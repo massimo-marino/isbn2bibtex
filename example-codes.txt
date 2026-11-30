@@ -3,6 +3,7 @@
 978-0-13-110362-7
 0-262-03384-4        # CLRS, ISBN-10
 978-1-57-955008-0    # Stephen Wolfram, A New Kind of Science
+979-8146299457       # Godin & Lemire, Introduction to Machine Learning and Artificial Intelligence with Python, ISBN-13
 
 # papers
 10.1038/nature14539

@@ -30,6 +30,13 @@ The 2 programs must implement the following requirements:
 14. The log, `.bib` and input files must be three different files;
 15. Optional command line argument --help must print a help text about the usage of the tool;
 16. Optional command line argument --version must print the version of the tool;
-17. For the C++23 implementation: Provide a `Makefile` for compiling the C++23 program so that it runs on linux ubuntu 24.04 or later; do not to generate code for other platforms or operating systems. In the `Makefile` also implement: `makes strip`; `make clean`; `make install`; `make uninstall`; `make help`. The compilation outputs and binaries must be saved in a build directory, e.g. `build/`. The binary executable must be installed in the default place for linux ubuntu, if not specified otherwise;
-18. Provide a `README-cpp.md` for the C++23 implementation detailing: requirements for the development environment and their installation, for building, and for running the C++23 code; what it does and how; how to build it and install/uninstall (list all `Makefile` capabilities); how to use it with examples;
-19. Provide a `README-py.md` for the python implementation detailing: requirements for the development environment and their installation, for building (if needed), and for running the python code; what it does and how; how to use it with examples.
+17. All C++23 code for isbn2bibtex must be unit testable using Googletest; see requirement 21 for the implementation of the unit tests;
+18. For the C++23 implementation: Provide a `Makefile` for compiling the C++23 program so that it runs on linux ubuntu 24.04 or later; do not to generate code for other platforms or operating systems. In the `Makefile` also implement: `makes strip`; `make clean`; `make install`; `make uninstall`; `make help`. The compilation outputs and binaries must be saved in a build directory, e.g. `build/`. The binary executable must be installed in the default place for linux ubuntu, if not specified otherwise;
+19. Provide a `README-cpp.md` for the C++23 implementation detailing: requirements for the development environment and their installation, for building, and for running the C++23 code; what it does and how; how to build it and install/uninstall (list all `Makefile` capabilities); how to use it with examples;
+20. Provide a `README-py.md` for the python implementation detailing: requirements for the development environment and their installation, for building (if needed), and for running the python code; what it does and how; how to use it with examples;
+21. Create a side project for the Googletest suite as follows:
+    21.1. generate the C++23 unit test code for Linux Ubuntu 24.04 or later; do not consider other platforms or operating systems;
+    21.2. create unit tests to improve code coverage as close as possible to 100%; use gcov for code coverage;
+    21.3. create unit tests for edge cases, possible crashes, and Undefined Behaviours; provide comments for all unit tests covering all those potential issues;
+    21.4. provide a CMakeLists.txt to build the binary;
+    21.5. provide a README in markdown format with all instructions for building and running the tests and get the code coverage results.

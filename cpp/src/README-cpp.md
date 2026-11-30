@@ -27,10 +27,24 @@ sudo apt install build-essential pkg-config libcurl4-openssl-dev nlohmann-json3-
 
 An internet connection is required at run time.
 
-## 2. Building, installing, uninstalling
+## 2. Source layout
+
+| File | Role |
+|---|---|
+| `main.cpp` | Command line entry point (a few lines). |
+| `isbn2bibtex.hpp` | Library interface: everything is declared in namespace `i2b` so it can be unit tested. |
+| `isbn2bibtex.cpp` | Library implementation: parsing, HTTP, BibTeX rendering, command line handling. |
+| `Makefile` | Build, install and uninstall rules. |
+
+`std::regex` is not used: libstdc++'s regex engine recurses once per matched
+character and can overflow the stack on very long inputs, so every pattern is
+implemented as a small linear-time scanner.
+
+## 3. Building, installing, uninstalling
 
 ```bash
 make                 # compile -> build/isbn2bibtex
+make strip           # optional: strip symbols from the binary
 sudo make install    # install to /usr/local/bin/isbn2bibtex
 sudo make uninstall  # remove it
 make clean           # delete build/
@@ -40,8 +54,8 @@ All Makefile capabilities:
 
 | Target | What it does |
 |---|---|
-| `make` / `make all` | Builds `build/isbn2bibtex` (objects, dependency files and binary all stay in `build/`). Default target. |
-| `make strip` | Strips the `build/isbn2bibtex` binary. |
+| `make` / `make all` | Compiles `main.cpp` and `isbn2bibtex.cpp` and links `build/isbn2bibtex` (objects, dependency files and binary all stay in `build/`; a change to `isbn2bibtex.hpp` rebuilds both objects). Default target. |
+| `make strip` | Builds if needed, then strips symbols from `build/isbn2bibtex` (smaller binary). |
 | `make clean` | Deletes the `build/` directory. |
 | `make install` | Builds if needed, then installs the executable (mode 0755) into `$(BINDIR)`, by default `/usr/local/bin`, the standard place on Ubuntu for locally built software. Usually needs `sudo`. |
 | `make uninstall` | Removes `$(BINDIR)/isbn2bibtex`. Usually needs `sudo`. |
@@ -56,6 +70,7 @@ Variables you can override on the command line:
 | `DESTDIR` | *(empty)* | Staging root for packaging, e.g. `DESTDIR=/tmp/stage`. |
 | `CXX` | `g++` | C++ compiler (must support `-std=c++23`). |
 | `CXXFLAGS` | `-O2 -g0` | Extra compiler flags. |
+| `STRIP` | `strip` | Strip tool used by `make strip`. |
 
 Install without root, into your home directory:
 
@@ -64,7 +79,7 @@ make install PREFIX=$HOME/.local     # make sure ~/.local/bin is in your PATH
 make uninstall PREFIX=$HOME/.local
 ```
 
-## 3. What it does and how
+## 4. What it does and how
 
 1. **Parses the command line** (see below). Exactly one of `<isbn-or-doi>` and
    `--read-from-file` must be given.
@@ -146,7 +161,7 @@ anything after a `#` are ignored.
 | 2 | usage error (bad arguments, same file used twice, unreadable input) |
 | 3 | no internet connection |
 
-## 4. Usage
+## 5. Usage
 
 ```text
 isbn2bibtex [ --help ] [ --version ] [ --log <log-file> ]
@@ -162,7 +177,7 @@ isbn2bibtex [ --help ] [ --version ] [ --log <log-file> ]
 | `--save-to-file <file>` | Append the BibTeX entries to this `.bib` file. |
 | `--log <file>` | Log file name (`.log`). |
 | `--retry <n>` | Max retries for HTTP 408/429 only. Default 0. |
-| `--delay <s>` | Seconds between retries (real number). Used only with `--retry`. Default 0.5. |
+| `--delay <s>` | Seconds between retries (real number from 0 to 86400). Used only with `--retry`. Default 0.5. |
 | `--help` | Print the help text. |
 | `--version` | Print the version. |
 
@@ -202,10 +217,13 @@ Sample output entry:
 }
 ```
 
-## 5. Notes
+## 6. Notes
 
 * The data come from third-party services; their coverage and quality vary, so
   check the entries (especially `address`, which not every service provides).
+* Options can also be written as `--option=value`; `--help` and `--version`
+  take no value.
+* Responses larger than 16 MiB are aborted and reported as a network error.
 * Testing hook: if the environment variable `ISBN2BIBTEX_ENDPOINT_OVERRIDE` is
   set (e.g. `http://127.0.0.1:8765`), the scheme and host of every request are
   replaced by it, which allows testing against a local mock server.

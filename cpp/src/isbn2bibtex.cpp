@@ -1,10 +1,16 @@
-// isbn2bibtex - turn ISBN / DOI codes into BibTeX entries.
+// isbn2bibtex - turn ISBN / DOI codes into BibTeX entries (library part).
 //
 // C++23 implementation for Ubuntu 24.04+ (g++ >= 13, libcurl, nlohmann-json).
-// See README-cpp.md for details.
+// See README.md for details.
+//
+// Compared with the original single-file program, std::regex is no longer used:
+// libstdc++'s regex executor recurses once per matched character and overflows
+// the stack (SIGSEGV) on inputs of roughly 100 000 characters. Every pattern was
+// replaced with a small linear-time scanner.
+
+#include "isbn2bibtex.hpp"
 
 #include <curl/curl.h>
-#include <nlohmann/json.hpp>
 
 #include <signal.h>
 
@@ -17,36 +23,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
-#include <fstream>
-#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <optional>
-#include <regex>
-#include <set>
-#include <stdexcept>
-#include <string>
-#include <string_view>
+#include <system_error>
 #include <thread>
-#include <utility>
-#include <vector>
 
-namespace {
+namespace i2b {
 
 namespace fs = std::filesystem;
-using json = nlohmann::json;
-using namespace std::string_literals;
-
-constexpr std::string_view kProg = "isbn2bibtex";
-constexpr std::string_view kVersion = "1.0.0";
-constexpr long kHttpTimeoutSeconds = 20;
-constexpr const char* kOverrideEnv = "ISBN2BIBTEX_ENDPOINT_OVERRIDE";  // testing hook
-
-constexpr int kExitOk = 0;
-constexpr int kExitSomeFailed = 1;
-constexpr int kExitUsage = 2;
-constexpr int kExitNoInternet = 3;
 
 const std::string kHelpText = R"(isbn2bibtex @VERSION@ - generate BibTeX entries from ISBN or DOI codes
 
@@ -78,8 +63,8 @@ ARGUMENTS
       Maximum number of retries of a request that failed with HTTP 408 or
       429 (no other error is retried). Default: 0.
   --delay <seconds>
-      Seconds (real number) to wait before each retry. Only used together
-      with --retry. Default: 0.5.
+      Seconds (real number between 0 and 86400) to wait before each retry.
+      Only used together with --retry. Default: 0.5.
   --help       Print this help text and exit.
   --version    Print the version and exit.
 
@@ -98,20 +83,36 @@ EXAMPLES
 )";
 
 // ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-struct UsageError : std::runtime_error { using std::runtime_error::runtime_error; };
-struct CodeError : std::runtime_error { using std::runtime_error::runtime_error; };
-struct TransportError : std::runtime_error { using std::runtime_error::runtime_error; };
-struct RecordError : std::runtime_error { using std::runtime_error::runtime_error; };
-struct FetchError : std::runtime_error {
-    FetchError(const std::string& reason, int retries) : std::runtime_error(reason), retries_done(retries) {}
-    int retries_done;
-};
-
-// ---------------------------------------------------------------------------
 // String helpers
 // ---------------------------------------------------------------------------
+namespace {
+
+bool is_space(char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }
+bool is_digit(char c) { return c >= '0' && c <= '9'; }
+bool is_word(char c) { return is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+
+std::size_t skip_spaces(std::string_view s, std::size_t pos) {
+    while (pos < s.size() && is_space(s[pos])) ++pos;
+    return pos;
+}
+
+// Case-insensitive "does `s` contain `lit` at `pos`?" (`lit` must be lower case).
+bool starts_with_at(std::string_view s, std::size_t pos, std::string_view lit) {
+    if (pos > s.size() || s.size() - pos < lit.size()) return false;
+    for (std::size_t i = 0; i < lit.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(s[pos + i])) != lit[i]) return false;
+    return true;
+}
+
+int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+}  // namespace
+
 std::string trim(std::string_view s) {
     constexpr std::string_view ws = " \t\r\n\f\v";
     const auto b = s.find_first_not_of(ws);
@@ -130,6 +131,7 @@ bool ends_with_icase(const std::string& s, std::string_view suffix) {
 }
 
 std::string replace_all(std::string s, std::string_view from, std::string_view to) {
+    if (from.empty()) return s;  // an empty needle would loop forever
     for (std::size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos; pos += to.size())
         s.replace(pos, from.size(), to);
     return s;
@@ -163,9 +165,8 @@ void append_utf8(std::string& out, char32_t cp) {
 std::string percent_decode(std::string_view s) {
     std::string out;
     for (std::size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
-            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-            out += static_cast<char>(std::stoi(std::string(s.substr(i + 1, 2)), nullptr, 16));
+        if (s[i] == '%' && i + 2 < s.size() && hex_value(s[i + 1]) >= 0 && hex_value(s[i + 2]) >= 0) {
+            out += static_cast<char>(hex_value(s[i + 1]) * 16 + hex_value(s[i + 2]));
             i += 2;
         } else {
             out += s[i];
@@ -190,55 +191,104 @@ std::string percent_encode(std::string_view s) {
 // ---------------------------------------------------------------------------
 // ISBN / DOI parsing
 // ---------------------------------------------------------------------------
-struct Code {
-    enum class Kind { Isbn, Doi } kind;
-    std::string value;  // canonical ISBN-13 digits, or bare DOI
-};
-
 char isbn10_check_digit(std::string_view first9) {
     int total = 0;
-    for (int i = 0; i < 9; ++i) total += (10 - i) * (first9[i] - '0');
+    for (int i = 0; i < 9; ++i) total += (10 - i) * (first9[static_cast<std::size_t>(i)] - '0');
     const int v = (11 - total % 11) % 11;
     return v == 10 ? 'X' : static_cast<char>('0' + v);
 }
 
 char isbn13_check_digit(std::string_view first12) {
     int total = 0;
-    for (int i = 0; i < 12; ++i) total += (first12[i] - '0') * (i % 2 ? 3 : 1);
+    for (int i = 0; i < 12; ++i) total += (first12[static_cast<std::size_t>(i)] - '0') * (i % 2 ? 3 : 1);
     return static_cast<char>('0' + (10 - total % 10) % 10);
 }
 
-Code parse_code(const std::string& raw) {
-    static const std::regex doi_prefix(R"(^(?:doi\s*:\s*|https?://(?:dx\.)?doi\.org/))", std::regex::icase);
-    static const std::regex isbn_prefix(R"(^isbn(?:[-\s]?(10|13))?\s*[:=]?\s*)", std::regex::icase);
-    static const std::regex bare_doi(R"(^10\.\d{4,9}/\S+$)");
-    static const std::regex isbn10_re(R"(\d{9}[\dXx])");
-    static const std::regex isbn13_re(R"(\d{13})");
+std::size_t doi_prefix_length(std::string_view s) {
+    if (starts_with_at(s, 0, "doi")) {
+        const std::size_t p = skip_spaces(s, 3);
+        if (p < s.size() && s[p] == ':') return skip_spaces(s, p + 1);
+        return 0;
+    }
+    if (starts_with_at(s, 0, "http")) {
+        std::size_t p = 4;
+        if (starts_with_at(s, p, "s")) ++p;
+        if (!starts_with_at(s, p, "://")) return 0;
+        p += 3;
+        if (starts_with_at(s, p, "dx.")) p += 3;
+        if (starts_with_at(s, p, "doi.org/")) return p + 8;
+    }
+    return 0;
+}
 
+std::optional<IsbnPrefix> isbn_prefix(std::string_view s) {
+    if (!starts_with_at(s, 0, "isbn")) return std::nullopt;
+    IsbnPrefix result;
+    std::size_t pos = 4;
+
+    // Optional "-10", " 13", "13" ... The two digits only declare a length when they are not the
+    // start of a longer digit run: "ISBN 1338299190" is an ISBN-10, not "ISBN-13" + "38299190".
+    std::size_t q = pos;
+    if (q < s.size() && (s[q] == '-' || is_space(s[q]))) ++q;
+    if ((starts_with_at(s, q, "10") || starts_with_at(s, q, "13")) && (q + 2 >= s.size() || !is_digit(s[q + 2]))) {
+        result.declared = std::string(s.substr(q, 2));
+        pos = q + 2;
+    }
+    pos = skip_spaces(s, pos);
+    if (pos < s.size() && (s[pos] == ':' || s[pos] == '=')) ++pos;
+    result.length = skip_spaces(s, pos);
+    return result;
+}
+
+bool is_bare_doi(std::string_view s) {
+    if (!s.starts_with("10.")) return false;
+    std::size_t p = 3;
+    while (p < s.size() && is_digit(s[p])) ++p;
+    const std::size_t registrant_digits = p - 3;
+    if (registrant_digits < 4 || registrant_digits > 9) return false;
+    if (p >= s.size() || s[p] != '/') return false;
+    ++p;
+    if (p >= s.size()) return false;  // empty suffix
+    for (; p < s.size(); ++p) {
+        const auto c = static_cast<unsigned char>(s[p]);
+        if (std::isspace(c) || std::iscntrl(c)) return false;
+    }
+    return true;
+}
+
+namespace {
+
+bool all_digits(std::string_view s) {
+    return std::ranges::all_of(s, [](char c) { return is_digit(c); });
+}
+
+}  // namespace
+
+Code parse_code(const std::string& raw) {
     std::string text = strip_quotes(raw);
     if (text.empty()) throw CodeError("empty ISBN/DOI");
 
-    std::smatch m;
-    if (std::regex_search(text, m, doi_prefix)) {
-        const std::string doi = trim(percent_decode(text.substr(m.length(0))));
-        if (!std::regex_match(doi, bare_doi))
+    if (const std::size_t n = doi_prefix_length(text); n > 0) {
+        const std::string doi = trim(percent_decode(std::string_view(text).substr(n)));
+        if (!is_bare_doi(doi))
             throw CodeError(std::format("malformed DOI '{}' (expected 10.<registrant>/<suffix>)", doi));
         return {Code::Kind::Doi, doi};
     }
 
     std::string declared;
-    const bool had_prefix = std::regex_search(text, m, isbn_prefix);
-    if (had_prefix) {
-        declared = m[1].str();
-        text = text.substr(m.length(0));
+    const auto prefix = isbn_prefix(text);
+    if (prefix) {
+        declared = prefix->declared;
+        text = text.substr(prefix->length);
     }
-    if (!had_prefix && std::regex_match(text, bare_doi)) return {Code::Kind::Doi, text};
+    if (!prefix && is_bare_doi(text)) return {Code::Kind::Doi, text};
 
     std::string digits;
     for (char c : text)
-        if (!std::isspace(static_cast<unsigned char>(c)) && c != '-') digits += c;
+        if (!is_space(c) && c != '-') digits += c;
 
-    if (std::regex_match(digits, isbn10_re)) {
+    if (digits.size() == 10 && all_digits(std::string_view(digits).substr(0, 9)) &&
+        (is_digit(digits[9]) || digits[9] == 'X' || digits[9] == 'x')) {
         if (declared == "13") throw CodeError("declared ISBN-13 but the code has 10 characters");
         digits[9] = static_cast<char>(std::toupper(static_cast<unsigned char>(digits[9])));
         const char expected = isbn10_check_digit(digits);
@@ -248,7 +298,7 @@ Code parse_code(const std::string& raw) {
         core += isbn13_check_digit(core);
         return {Code::Kind::Isbn, core};
     }
-    if (std::regex_match(digits, isbn13_re)) {
+    if (digits.size() == 13 && all_digits(digits)) {
         if (declared == "10") throw CodeError("declared ISBN-10 but the code has 13 digits");
         if (digits.compare(0, 3, "978") != 0 && digits.compare(0, 3, "979") != 0)
             throw CodeError("invalid ISBN-13 prefix (must be 978 or 979)");
@@ -263,6 +313,8 @@ Code parse_code(const std::string& raw) {
 // ---------------------------------------------------------------------------
 // Text cleaning, ASCII folding and BibTeX rendering
 // ---------------------------------------------------------------------------
+namespace {
+
 // ASCII replacement for U+00C0 .. U+017F (generated from Unicode NFKD).
 constexpr std::array<const char*, 192> kFold = {{
     "A", "A", "A", "A", "A", "A", "AE", "C",
@@ -291,15 +343,17 @@ constexpr std::array<const char*, 192> kFold = {{
     "Y", "Z", "z", "Z", "z", "Z", "z", "s"
 }};
 
+}  // namespace
+
 std::string ascii_fold(std::string_view s) {
     std::string out;
     for (std::size_t i = 0; i < s.size();) {
         const auto c = static_cast<unsigned char>(s[i]);
         if (c < 0x80) { out += static_cast<char>(c); ++i; continue; }
-        int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-        if (len == 1 || i + len > s.size()) { ++i; continue; }  // stray byte
-        char32_t cp = c & (0xFF >> (len + 1));
-        for (int k = 1; k < len; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+        const std::size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (len == 1 || i + len > s.size()) { ++i; continue; }  // stray byte / truncated sequence
+        char32_t cp = c & (0xFFu >> (len + 1));
+        for (std::size_t k = 1; k < len; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3Fu);
         i += len;
         if (cp >= 0xC0 && cp < 0xC0 + kFold.size()) out += kFold[cp - 0xC0];
     }
@@ -329,7 +383,8 @@ std::string html_unescape(const std::string& s) {
                     const char* b = name.data() + (hex ? 2 : 1);
                     const char* e = name.data() + name.size();
                     auto [ptr, ec] = std::from_chars(b, e, cp, hex ? 16 : 10);
-                    if (ec == std::errc() && ptr == e && cp > 0 && cp < 0x110000) {
+                    const bool surrogate = cp >= 0xD800 && cp <= 0xDFFF;  // not encodable in UTF-8
+                    if (ec == std::errc() && ptr == e && cp > 0 && cp < 0x110000 && !surrogate) {
                         append_utf8(out, static_cast<char32_t>(cp));
                         i = semi;
                         continue;
@@ -342,18 +397,36 @@ std::string html_unescape(const std::string& s) {
     return out;
 }
 
+// Removes "<...>" sequences: '<', at least one character that is not '>', then '>'.
+// (Equivalent to std::regex_replace(s, "<[^>]+>", "") but linear time and stack safe.)
+std::string strip_tags(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] != '<') { out += s[i++]; continue; }
+        const auto close = s.find('>', i + 1);
+        if (close == std::string_view::npos) {  // no '>' anywhere after this point
+            out.append(s.substr(i));
+            break;
+        }
+        if (close == i + 1) { out += s[i++]; continue; }  // "<>" is not a tag
+        i = close + 1;
+    }
+    return out;
+}
+
 // Plain text from a JSON value: strip markup/entities, squeeze spaces.
 std::string clean_text(const json& v) {
     std::string raw;
     if (v.is_string()) raw = v.get<std::string>();
     else if (v.is_number() || v.is_boolean()) raw = v.dump();
     else return {};
-    static const std::regex tag("<[^>]+>");
-    raw = html_unescape(std::regex_replace(raw, tag, ""));
+    raw = html_unescape(strip_tags(raw));
     std::string out;
     bool pending_space = false;
     for (char c : raw) {
-        if (std::isspace(static_cast<unsigned char>(c))) {
+        if (is_space(c)) {
             pending_space = !out.empty();
         } else {
             if (pending_space) out += ' ';
@@ -390,20 +463,51 @@ std::string bib_author(const std::string& name) {
     return bib_escape(name);
 }
 
-std::string first_year(const std::string& text) {
-    static const std::regex year(R"(\b(\d{4})\b)");
-    std::smatch m;
-    return std::regex_search(text, m, year) ? m[1].str() : std::string{};
+// For verbatim fields (url, doi, isbn ...): only braces would break the entry.
+std::string strip_braces(std::string_view s) {
+    std::string out;
+    for (char c : s)
+        if (c != '{' && c != '}') out += c;
+    return out;
 }
 
-struct Record {
-    std::string entry_type = "book";
-    std::vector<std::string> authors;  // BibTeX-ready names
-    std::string key_name;              // surname used for the cite key
-    std::string title, publisher, address, year, url, isbn, doi, issn;
-    std::string container;             // journal or book title
-    std::string volume, number, pages;
-};
+// First run of exactly four digits that is not part of a longer word ("\b\d{4}\b").
+std::string first_year(const std::string& text) {
+    for (std::size_t i = 0; i + 4 <= text.size(); ++i) {
+        if (!is_digit(text[i])) continue;
+        if (i > 0 && is_word(text[i - 1])) continue;
+        if (!all_digits(std::string_view(text).substr(i, 4))) continue;
+        if (i + 4 < text.size() && is_word(text[i + 4])) continue;
+        return text.substr(i, 4);
+    }
+    return {};
+}
+
+// Each run of "-", en dash or em dash (with surrounding blanks) becomes "--".
+std::string normalize_page_dashes(std::string_view s) {
+    auto dash_length = [&](std::size_t pos) -> std::size_t {
+        if (pos < s.size() && s[pos] == '-') return 1;
+        if (s.substr(pos).starts_with("\xE2\x80\x93") || s.substr(pos).starts_with("\xE2\x80\x94")) return 3;
+        return 0;
+    };
+    std::string out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const std::size_t after_blanks = skip_spaces(s, i);
+        if (const std::size_t d = dash_length(after_blanks); d > 0) {
+            std::size_t p = after_blanks;
+            for (std::size_t len = d; len > 0; len = dash_length(p)) p += len;
+            out += "--";
+            i = skip_spaces(s, p);
+        } else if (after_blanks > i) {
+            out.append(s.substr(i, after_blanks - i));  // blanks not followed by a dash
+            i = after_blanks;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
 
 std::string cite_key(const Record& rec) {
     std::string surname;
@@ -424,7 +528,10 @@ std::string cite_key(const Record& rec) {
             cur.clear();
         }
     }
-    return surname + rec.year + word;
+    std::string year;  // keep keys free of braces, commas, slashes ... whatever the caller put in the year
+    for (char c : rec.year)
+        if (std::isalnum(static_cast<unsigned char>(c))) year += c;
+    return surname + year + word;
 }
 
 std::string render_bibtex(const Record& rec, const std::string& key) {
@@ -443,15 +550,14 @@ std::string render_bibtex(const Record& rec, const std::string& key) {
     }
     fields.push_back({"publisher", bib_escape(rec.publisher), true});
     fields.push_back({"address", bib_escape(rec.address), true});
-    fields.push_back({"year", rec.year, true});
+    fields.push_back({"year", strip_braces(rec.year), true});
     fields.push_back({"volume", bib_escape(rec.volume), false});
     fields.push_back({"number", bib_escape(rec.number), false});
-    static const std::regex dashes("\\s*(?:-|\xE2\x80\x93|\xE2\x80\x94)+\\s*");
-    fields.push_back({"pages", std::regex_replace(rec.pages, dashes, "--"), false});
-    fields.push_back({"url", rec.url, true});
-    fields.push_back({"isbn", rec.isbn, true});
-    fields.push_back({"issn", rec.issn, false});
-    fields.push_back({"doi", rec.doi, false});
+    fields.push_back({"pages", strip_braces(normalize_page_dashes(rec.pages)), false});
+    fields.push_back({"url", strip_braces(rec.url), true});
+    fields.push_back({"isbn", strip_braces(rec.isbn), true});
+    fields.push_back({"issn", strip_braces(rec.issn), false});
+    fields.push_back({"doi", strip_braces(rec.doi), false});
 
     std::string out = std::format("@{}{{{},\n", rec.entry_type, key);
     for (const auto& f : fields) {
@@ -477,7 +583,8 @@ bool truthy(const json& j) {
     if (j.is_null()) return false;
     if (j.is_boolean()) return j.get<bool>();
     if (j.is_number()) return j.get<double>() != 0;
-    if (j.is_string() || j.is_object() || j.is_array()) return !j.empty();
+    if (j.is_string()) return !j.get_ref<const std::string&>().empty();
+    if (j.is_object() || j.is_array()) return !j.empty();
     return true;
 }
 
@@ -596,8 +703,13 @@ Record record_from_csl(const json& csl, const std::string& doi) {
     const json& parts = member(issued, "date-parts");
     if (parts.is_array() && !parts.empty() && parts.front().is_array() && !parts.front().empty()) {
         const json& y = parts.front().front();
-        if (y.is_number_integer() && y.get<long>() != 0) r.year = std::to_string(y.get<long>());
-        else if (y.is_string()) r.year = y.get<std::string>();
+        if (y.is_number_integer()) {
+            // Values above INT64_MAX wrap to negative and are rejected like any other implausible year.
+            const auto v = y.get<std::int64_t>();
+            if (v > 0 && v <= 9999) r.year = std::to_string(v);
+        } else if (y.is_string()) {
+            r.year = first_year(y.get<std::string>());
+        }
     }
 
     r.entry_type = csl_entry_type(clean_text(member(csl, "type")));
@@ -607,7 +719,7 @@ Record record_from_csl(const json& csl, const std::string& doi) {
     r.url = "https://doi.org/" + doi;
     r.doi = doi;
     for (char c : clean_text(first_of(member(csl, "ISBN"))))
-        if (std::isdigit(static_cast<unsigned char>(c)) || c == 'X' || c == 'x')
+        if (is_digit(c) || c == 'X' || c == 'x')
             r.isbn += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     r.issn = clean_text(first_of(member(csl, "ISSN")));
     r.container = clean_text(first_of(member(csl, "container-title")));
@@ -633,22 +745,19 @@ Record parse_crossref(const std::string& body, const std::string& doi) {
 // ---------------------------------------------------------------------------
 // HTTP (libcurl)
 // ---------------------------------------------------------------------------
-struct CurlGlobal {
-    CurlGlobal() { curl_global_init(CURL_GLOBAL_DEFAULT); }
-    ~CurlGlobal() { curl_global_cleanup(); }
-};
-
-struct HttpResponse {
-    long status = 0;
-    std::string body;
-};
+CurlGlobal::CurlGlobal() { curl_global_init(CURL_GLOBAL_DEFAULT); }
+CurlGlobal::~CurlGlobal() { curl_global_cleanup(); }
 
 std::size_t write_body(char* data, std::size_t size, std::size_t n, void* user) {
-    static_cast<std::string*>(user)->append(data, size * n);
-    return size * n;
+    if (n != 0 && size > SIZE_MAX / n) return 0;  // size * n would overflow
+    const std::size_t total = size * n;
+    auto* body = static_cast<std::string*>(user);
+    if (total > kMaxBodyBytes || body->size() > kMaxBodyBytes - total) return 0;  // abort the transfer
+    body->append(data, total);
+    return total;
 }
 
-HttpResponse http_get(const std::string& url, const std::string& accept, bool head_only = false) {
+HttpResponse http_get(const std::string& url, const std::string& accept, bool head_only) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), &curl_easy_cleanup);
     if (!curl) throw TransportError("cannot initialise libcurl");
 
@@ -733,13 +842,6 @@ bool internet_available() {
 // ---------------------------------------------------------------------------
 // Sources and retry logic
 // ---------------------------------------------------------------------------
-struct Source {
-    enum class Parser { OpenLibrary, GoogleBooks, CslJson, Crossref } parser;
-    std::string url;
-    std::string accept;
-    std::string label;  // the request as it is logged
-};
-
 std::vector<Source> sources_for(const Code& code) {
     const std::string json_accept = "application/json";
     if (code.kind == Code::Kind::Isbn) {
@@ -757,7 +859,10 @@ std::vector<Source> sources_for(const Code& code) {
             {Source::Parser::Crossref, cr, json_accept, "GET " + cr}};
 }
 
-using RetryCallback = std::function<void(const Source&, int, const std::string&)>;
+double clamp_delay(double seconds) {
+    if (!(seconds > 0)) return 0;  // also catches NaN
+    return seconds > kMaxDelaySeconds ? kMaxDelaySeconds : seconds;
+}
 
 // GET src.url; retry on HTTP 408/429 only. Returns the body and retries used.
 std::pair<std::string, int> fetch(const Source& src, int max_retries, double delay, const RetryCallback& on_retry) {
@@ -774,7 +879,7 @@ std::pair<std::string, int> fetch(const Source& src, int max_retries, double del
         if ((resp.status == 408 || resp.status == 429) && retries < max_retries) {
             ++retries;
             on_retry(src, retries, reason);
-            std::this_thread::sleep_for(std::chrono::duration<double>(delay));
+            std::this_thread::sleep_for(std::chrono::duration<double>(clamp_delay(delay)));
             continue;
         }
         throw FetchError(reason, retries);
@@ -792,7 +897,8 @@ Record parse_response(Source::Parser parser, const std::string& body, const std:
 }
 
 // Try every source in turn; return the record and the request that succeeded.
-std::pair<Record, std::string> resolve(const Code& code, int max_retries, double delay, const RetryCallback& on_retry) {
+std::pair<Record, std::string> resolve(const Code& code, int max_retries, double delay,
+                                       const RetryCallback& on_retry) {
     std::string failures;
     auto add_failure = [&](const std::string& text) { failures += (failures.empty() ? "" : "; ") + text; };
     for (const Source& src : sources_for(code)) {
@@ -842,13 +948,6 @@ bool copy_to_clipboard(const std::string& text) {
 // ---------------------------------------------------------------------------
 // Command line
 // ---------------------------------------------------------------------------
-struct Options {
-    std::optional<std::string> code, input_file, bib_file, log_file;
-    std::optional<long> retry;
-    std::optional<double> delay;
-    bool help = false, version = false;
-};
-
 void warn(const std::string& text) { std::cerr << "WARNING: " << text << std::endl; }
 
 Options parse_args(const std::vector<std::string>& args) {
@@ -875,9 +974,10 @@ Options parse_args(const std::vector<std::string>& args) {
             if (i + 1 >= args.size()) throw UsageError(arg + " requires a value");
             return args[++i];
         };
-        if (arg == "--help") o.help = true;
-        else if (arg == "--version") o.version = true;
-        else if (arg == "--read-from-file") set_once(o.input_file, arg, value());
+        if (arg == "--help" || arg == "--version") {
+            if (inline_value) throw UsageError(arg + " does not take a value");
+            (arg == "--help" ? o.help : o.version) = true;
+        } else if (arg == "--read-from-file") set_once(o.input_file, arg, value());
         else if (arg == "--save-to-file") set_once(o.bib_file, arg, value());
         else if (arg == "--log") set_once(o.log_file, arg, value());
         else if (arg == "--retry") {
@@ -891,8 +991,8 @@ Options parse_args(const std::vector<std::string>& args) {
             const std::string v = value();
             char* end = nullptr;
             const double d = std::strtod(v.c_str(), &end);
-            if (v.empty() || *end != '\0' || !std::isfinite(d) || d < 0)
-                throw UsageError("--delay must be a real number >= 0");
+            if (v.empty() || *end != '\0' || !std::isfinite(d) || d < 0 || d > kMaxDelaySeconds)
+                throw UsageError("--delay must be a real number between 0 and 86400");
             o.delay = d;
         } else {
             throw UsageError("unknown option '" + arg + "' (try --help)");
@@ -924,26 +1024,27 @@ std::string ensure_extension(const std::string& name, std::string_view ext, std:
 }
 
 bool same_file(const std::string& a, const std::string& b) {
-    std::error_code ec1, ec2;
-    const auto pa = fs::weakly_canonical(a, ec1), pb = fs::weakly_canonical(b, ec2);
-    if (ec1 || ec2) return fs::absolute(a).lexically_normal() == fs::absolute(b).lexically_normal();
-    return pa == pb;
+    // weakly_canonical() of a *relative* path that does not exist yet stays relative in libstdc++
+    // ("new.txt" != "./new.txt"), so both paths are made absolute first. The error_code overloads keep
+    // this function from throwing when the working directory has been deleted.
+    std::error_code e1, e2, e3, e4;
+    const auto abs_a = fs::absolute(a, e1), abs_b = fs::absolute(b, e2);
+    if (!e1 && !e2) {
+        const auto pa = fs::weakly_canonical(abs_a, e3), pb = fs::weakly_canonical(abs_b, e4);
+        if (!e3 && !e4) return pa == pb;
+        return abs_a.lexically_normal() == abs_b.lexically_normal();  // e.g. a path component is a regular file
+    }
+    return a == b;  // no usable working directory: plain string comparison
 }
 
-// Writes a line to the log file and to the terminal.
-class Reporter {
-public:
-    explicit Reporter(const std::string& path) : file_(path, std::ios::app) {
-        if (!file_) throw UsageError(std::format("cannot open log file '{}'", path));
-    }
-    void line(const std::string& text, bool error = false) {
-        file_ << text << std::endl;
-        (error ? std::cerr : std::cout) << text << std::endl;
-    }
+Reporter::Reporter(const std::string& path) : file_(path, std::ios::app) {
+    if (!file_) throw UsageError(std::format("cannot open log file '{}'", path));
+}
 
-private:
-    std::ofstream file_;
-};
+void Reporter::line(const std::string& text, bool error) {
+    file_ << text << std::endl;
+    (error ? std::cerr : std::cout) << text << std::endl;
+}
 
 int run(const std::vector<std::string>& argv) {
     const Options opt = parse_args(argv);
@@ -1060,17 +1161,25 @@ int run(const std::vector<std::string>& argv) {
     return failed ? kExitSomeFailed : kExitOk;
 }
 
-}  // namespace
+std::vector<std::string> args_from_argv(int argc, char** argv) {
+    if (argc <= 1 || argv == nullptr) return {};  // argv + 1 would be past the end for argc == 0
+    return std::vector<std::string>(argv + 1, argv + argc);
+}
 
-int main(int argc, char** argv) {
-    const CurlGlobal curl_global;
+int guarded_run(const std::vector<std::string>& args,
+                const std::function<int(const std::vector<std::string>&)>& runner) {
     try {
-        return run(std::vector<std::string>(argv + 1, argv + argc));
+        return runner(args);
     } catch (const UsageError& e) {
         std::cerr << kProg << ": error: " << e.what() << std::endl;
         return kExitUsage;
     } catch (const std::exception& e) {
         std::cerr << kProg << ": unexpected error: " << e.what() << std::endl;
         return kExitSomeFailed;
+    } catch (...) {
+        std::cerr << kProg << ": unexpected error: unknown exception" << std::endl;
+        return kExitSomeFailed;
     }
 }
+
+}  // namespace i2b

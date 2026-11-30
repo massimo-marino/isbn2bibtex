@@ -4,11 +4,13 @@
 #   sudo apt install build-essential pkg-config libcurl4-openssl-dev nlohmann-json3-dev
 
 PROGRAM   := isbn2bibtex
-SRC       := isbn2bibtex.cpp
+# main.cpp is the command line entry point; isbn2bibtex.cpp (+ isbn2bibtex.hpp)
+# is the library with all the logic, so that it can be unit tested.
+SRCS      := main.cpp isbn2bibtex.cpp
 BUILD_DIR := build
-OBJ       := $(BUILD_DIR)/$(PROGRAM).o
+OBJS      := $(SRCS:%.cpp=$(BUILD_DIR)/%.o)
 BIN       := $(BUILD_DIR)/$(PROGRAM)
-DEP       := $(OBJ:.o=.d)
+DEP       := $(OBJS:.o=.d)
 
 # Installation (GNU conventions; /usr/local/bin is the default place on Ubuntu
 # for software that is not installed by the package manager).
@@ -31,14 +33,15 @@ LDLIBS    := $(CURL_LIBS)
 
 all: $(BIN)  ## Build the executable into build/
 
-$(BIN): $(OBJ) | $(BUILD_DIR)
+$(BIN): $(OBJS) | $(BUILD_DIR)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 strip: $(BIN)  ## Strip symbols from the executable in build/
 	$(STRIP) --strip-unneeded $(BIN)
 	@echo "Stripped $(BIN)"
 
-$(OBJ): $(SRC) | $(BUILD_DIR)
+# Header dependencies (isbn2bibtex.hpp) are tracked through the generated .d files.
+$(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
 	$(CXX) $(ALL_CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR):

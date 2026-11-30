@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 
 PROG = "isbn2bibtex"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 USER_AGENT = f"{PROG}/{VERSION} (BibTeX generator; +https://github.com/)"
 HTTP_TIMEOUT = 20  # seconds, per request
 RETRYABLE_STATUS = (408, 429)
