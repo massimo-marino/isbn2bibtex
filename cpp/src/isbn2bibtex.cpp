@@ -677,7 +677,7 @@ std::string csl_entry_type(const std::string& type) {
     return it == types.end() ? "misc" : it->second;
 }
 
-// Builds a Record from CSL-JSON (doi.org) or from a Crossref `message`.
+// Builds a Record from CSL-JSON (doi.org) or from a Crossref `message` / item (`doi` may be empty).
 Record record_from_csl(const json& csl, const std::string& doi) {
     Record r;
     r.title = title_with_subtitle(first_of(member(csl, "title")), first_of(member(csl, "subtitle")));
@@ -716,8 +716,10 @@ Record record_from_csl(const json& csl, const std::string& doi) {
     r.publisher = clean_text(member(csl, "publisher"));
     r.address = clean_text(member(csl, "publisher-place"));
     if (r.address.empty()) r.address = clean_text(member(csl, "publisher-location"));
-    r.url = "https://doi.org/" + doi;
-    r.doi = doi;
+    if (!doi.empty()) {
+        r.url = "https://doi.org/" + doi;
+        r.doi = doi;
+    }
     for (char c : clean_text(first_of(member(csl, "ISBN"))))
         if (is_digit(c) || c == 'X' || c == 'x')
             r.isbn += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -740,6 +742,72 @@ Record parse_crossref(const std::string& body, const std::string& doi) {
     const json& message = member(data, "message");
     if (!message.is_object()) throw RecordError("unexpected JSON structure");
     return record_from_csl(message, doi);
+}
+
+Record parse_crossref_isbn(const std::string& body, const std::string& isbn13) {
+    const json data = load_json(body);
+    const json& items = member(member(data, "message"), "items");
+    if (!items.is_array() || items.empty()) throw RecordError("no record found");
+    for (const json& item : items) {
+        // The ISBN of a book is shared by its chapters, so only book-like items are accepted.
+        if (!item.is_object() || csl_entry_type(clean_text(member(item, "type"))) != "book") continue;
+        try {
+            Record r = record_from_csl(item, clean_text(member(item, "DOI")));
+            r.isbn = isbn13;
+            return r;
+        } catch (const RecordError&) {
+        }
+    }
+    throw RecordError("no book record found");
+}
+
+Record parse_openalex(const std::string& body, const std::string& doi) {
+    const json data = load_json(body);
+    if (!data.is_object()) throw RecordError("unexpected JSON structure");
+    Record r;
+    r.title = clean_text(member(data, "title"));
+    if (r.title.empty()) r.title = clean_text(member(data, "display_name"));
+    if (r.title.empty()) throw RecordError("record has no title");
+
+    const json& authorships = member(data, "authorships");
+    if (authorships.is_array()) {
+        for (const auto& a : authorships) {
+            std::string name = clean_text(member(member(a, "author"), "display_name"));
+            if (!name.empty()) r.authors.push_back(std::move(name));
+        }
+    }
+    r.key_name = r.authors.empty() ? "" : last_word(r.authors.front());
+
+    const json& py = member(data, "publication_year");
+    if (py.is_number_integer() && py.get<std::int64_t>() > 0 && py.get<std::int64_t>() <= 9999)
+        r.year = std::to_string(py.get<std::int64_t>());
+    else
+        r.year = first_year(clean_text(member(data, "publication_date")));
+
+    static const std::map<std::string, std::string> types = {{"article", "article"},
+                                                             {"review", "article"},
+                                                             {"book", "book"},
+                                                             {"book-chapter", "incollection"},
+                                                             {"dissertation", "phdthesis"}};
+    const auto t = types.find(clean_text(member(data, "type")));
+    r.entry_type = t == types.end() ? "misc" : t->second;
+
+    const json& source = member(member(data, "primary_location"), "source");
+    r.publisher = clean_text(member(source, "host_organization_name"));
+    r.issn = clean_text(member(source, "issn_l"));
+    if (r.issn.empty()) r.issn = clean_text(first_of(member(source, "issn")));
+    if (r.entry_type == "article" || r.entry_type == "incollection") r.container = clean_text(member(source, "display_name"));
+
+    const json& biblio = member(data, "biblio");
+    r.volume = clean_text(member(biblio, "volume"));
+    r.number = clean_text(member(biblio, "issue"));
+    const std::string first_page = clean_text(member(biblio, "first_page"));
+    const std::string last_page = clean_text(member(biblio, "last_page"));
+    r.pages = (last_page.empty() || last_page == first_page) ? first_page : first_page + "-" + last_page;
+
+    r.url = "https://doi.org/" + doi;
+    r.doi = doi;
+    return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -848,15 +916,19 @@ std::vector<Source> sources_for(const Code& code) {
         const auto ol = apply_override("https://openlibrary.org/api/books?bibkeys=ISBN:" + code.value +
                                        "&format=json&jscmd=data");
         const auto gb = apply_override("https://www.googleapis.com/books/v1/volumes?q=isbn:" + code.value);
+        const auto cr = apply_override("https://api.crossref.org/works?filter=isbn:" + code.value + "&rows=20");
         return {{Source::Parser::OpenLibrary, ol, json_accept, "GET " + ol},
-                {Source::Parser::GoogleBooks, gb, json_accept, "GET " + gb}};
+                {Source::Parser::GoogleBooks, gb, json_accept, "GET " + gb},
+                {Source::Parser::CrossrefIsbn, cr, json_accept, "GET " + cr}};
     }
     const std::string quoted = percent_encode(code.value);
     const std::string csl = "application/vnd.citationstyles.csl+json";
     const auto dx = apply_override("https://doi.org/" + quoted);
     const auto cr = apply_override("https://api.crossref.org/works/" + quoted);
+    const auto oa = apply_override("https://api.openalex.org/works/doi:" + quoted);
     return {{Source::Parser::CslJson, dx, csl, std::format("GET {} [Accept: {}]", dx, csl)},
-            {Source::Parser::Crossref, cr, json_accept, "GET " + cr}};
+            {Source::Parser::Crossref, cr, json_accept, "GET " + cr},
+            {Source::Parser::OpenAlex, oa, json_accept, "GET " + oa}};
 }
 
 double clamp_delay(double seconds) {
@@ -892,6 +964,8 @@ Record parse_response(Source::Parser parser, const std::string& body, const std:
         case Source::Parser::GoogleBooks: return parse_googlebooks(body, value);
         case Source::Parser::CslJson: return parse_csl_json(body, value);
         case Source::Parser::Crossref: return parse_crossref(body, value);
+        case Source::Parser::CrossrefIsbn: return parse_crossref_isbn(body, value);
+        case Source::Parser::OpenAlex: return parse_openalex(body, value);
     }
     throw RecordError("internal error");
 }

@@ -62,7 +62,7 @@ struct E2E : testing::Test {
 TEST_F(E2E, VersionAndHelp) {
     auto o = sh(kBin + " --version");
     EXPECT_EQ(o.exit_code, 0);
-    EXPECT_EQ(o.output, "isbn2bibtex 2.0.0\n");
+    EXPECT_EQ(o.output, "isbn2bibtex 3.0.0\n");
     o = sh(kBin + " --help");
     EXPECT_EQ(o.exit_code, 0);
     EXPECT_NE(o.output.find("USAGE"), std::string::npos);
@@ -72,6 +72,28 @@ TEST_F(E2E, SuccessfulLookup) {
     EXPECT_EQ(o.exit_code, 0) << o.output;
     EXPECT_TRUE(dir.exists("refs.bib"));
     EXPECT_NE(dir.read("clip.txt").find("@book{kernighan1988programming"), std::string::npos);
+}
+TEST_F(E2E, IsbnFallsBackToCrossref) {
+    FakeServer only_crossref([](const Request& r) -> Reply {
+        if (r.target.starts_with("/works?filter=isbn:")) return standard_handler()(r);
+        return Reply(404, "{}");
+    });
+    const auto o = sh("env -u WAYLAND_DISPLAY PATH=" + (dir.path() / "bin").string() + " " + std::string(i2b::kOverrideEnv) + "=" +
+                      only_crossref.base() + " " + kBin + " 978-0-13-110362-7 --log x.log");
+    EXPECT_EQ(o.exit_code, 0) << o.output;
+    EXPECT_NE(o.output.find("9780131103627: BibTeX generated with request: GET http://127.0.0.1:"), std::string::npos) << o.output;
+    EXPECT_NE(o.output.find("/works?filter=isbn:9780131103627"), std::string::npos) << o.output;
+}
+TEST_F(E2E, DoiFallsBackToOpenAlex) {
+    FakeServer only_openalex([](const Request& r) -> Reply {
+        if (r.target.starts_with("/works/doi:") || r.method == "HEAD") return standard_handler()(r);
+        return Reply(404, "{}");
+    });
+    const auto o = sh("env -u WAYLAND_DISPLAY PATH=" + (dir.path() / "bin").string() + " " + std::string(i2b::kOverrideEnv) + "=" +
+                      only_openalex.base() + " " + kBin + " doi:10.1038/nphys1170 --log y.log");
+    EXPECT_EQ(o.exit_code, 0) << o.output;
+    EXPECT_NE(o.output.find("/works/doi:10.1038/nphys1170"), std::string::npos) << o.output;
+    EXPECT_NE(dir.read("clip.txt").find("title     = {OpenAlex title}"), std::string::npos);
 }
 TEST_F(E2E, UsageErrorsExitWithCode2) {
     for (const char* args : {"", "--bogus", "a b", "--retry", "--retry x 978-0-13-110362-7", "--delay 1e400 --retry 1 x"}) {

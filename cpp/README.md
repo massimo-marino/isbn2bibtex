@@ -1,12 +1,12 @@
 # isbn2bibtex — C++23 port with a GoogleTest suite and gcov coverage
 
-`isbn2bibtex` turns ISBN-10 / ISBN-13 / DOI codes into BibTeX entries (Open Library and Google Books for
-ISBNs, doi.org and Crossref for DOIs). This repository contains the program, a unit-test suite written with
+`isbn2bibtex` turns ISBN-10 / ISBN-13 / DOI codes into BibTeX entries (Open Library, Google Books and
+Crossref for ISBNs; doi.org, Crossref and OpenAlex for DOIs). This repository contains the program, a unit-test suite written with
 GoogleTest, and everything needed to measure code coverage with `gcov`.
 
 **Target platform:** Ubuntu 24.04 LTS or later, g++ ≥ 13, C++23. No other platform is supported.
 
-Results of the last run (Ubuntu 24.04.5, g++ 13.3, 312 tests, all passing, also clean under ASan + UBSan):
+Results of the last run (Ubuntu 24.04.5, g++ 13.3, 330 tests, all passing, also clean under ASan + UBSan):
 
 | Metric | Result |
 |---|---|
@@ -36,7 +36,7 @@ tests/
   test_strings.cpp        trim, quotes, UTF-8, percent-encoding
   test_code_parsing.cpp   ISBN/DOI parsing and check digits
   test_text_bibtex.cpp    HTML/markup cleaning, ASCII folding, cite keys, BibTeX rendering
-  test_parsers.cpp        JSON parsers (Open Library, Google Books, CSL-JSON, Crossref)
+  test_parsers.cpp        JSON parsers (Open Library, Google Books, CSL-JSON, Crossref, OpenAlex)
   test_http.cpp           libcurl layer, retries, endpoint override, source fallback
   test_cli.cpp            option parsing, files, run(), clipboard, error guards
   test_robustness.cpp     deterministic fuzzing and large-input crash guards

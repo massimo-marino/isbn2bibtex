@@ -167,11 +167,27 @@ const char* const kCrossrefNature = R"({"status": "ok", "message": {"type": "jou
   "title": ["Crossref title"], "author": [{"family": "Doe", "given": "John"}],
   "issued": {"date-parts": [[2010]]}, "container-title": ["Nature Physics"]}})";
 
+const char* const kCrossrefIsbnKr = R"({"status": "ok", "message": {"total-results": 2, "items": [
+  {"type": "book-chapter", "DOI": "10.1000/chapter", "title": ["A chapter"], "author": [{"family": "Wrong", "given": "Ann"}]},
+  {"type": "monograph", "DOI": "10.1000/kr", "title": ["The C Programming Language"],
+   "author": [{"family": "Kernighan", "given": "Brian W."}, {"family": "Ritchie", "given": "Dennis M."}],
+   "publisher": "Pearson", "publisher-location": "Upper Saddle River", "issued": {"date-parts": [[1988]]},
+   "ISBN": ["http://id.crossref.org/isbn/9780131103627"]}]}})";
+
+const char* const kOpenAlexNature = R"({"id": "https://openalex.org/W1", "doi": "https://doi.org/10.1038/nphys1170",
+  "title": "OpenAlex title", "publication_year": 2011, "type": "article",
+  "authorships": [{"author": {"display_name": "Jane Q. Public"}}, {"author": {"display_name": "John Roe"}}],
+  "biblio": {"volume": "7", "issue": "2", "first_page": "100", "last_page": "108"},
+  "primary_location": {"source": {"display_name": "Nature Physics", "issn_l": "1745-2473",
+                                  "host_organization_name": "Springer Nature"}}})";
+
 FakeServer::Handler standard_handler() {
     return [](const Request& r) -> Reply {
         if (r.method == "HEAD") return Reply();
         if (r.target.starts_with("/api/books")) return Reply(200, kOpenLibraryKr);
         if (r.target.starts_with("/books/v1/volumes")) return Reply(200, kGoogleBooksKr);
+        if (r.target.starts_with("/works?filter=isbn:")) return Reply(200, kCrossrefIsbnKr);
+        if (r.target.starts_with("/works/doi:")) return Reply(200, kOpenAlexNature);
         if (r.target.starts_with("/works/")) return Reply(200, kCrossrefNature);
         if (r.target.starts_with("/10.")) return Reply(200, kCslNature, "application/vnd.citationstyles.csl+json");
         return Reply(404, "{}");

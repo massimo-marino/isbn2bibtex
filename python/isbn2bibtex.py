@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 
 PROG = "isbn2bibtex"
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 USER_AGENT = f"{PROG}/{VERSION} (BibTeX generator; +https://github.com/)"
 HTTP_TIMEOUT = 20  # seconds, per request
 RETRYABLE_STATUS = (408, 429)
@@ -409,7 +409,7 @@ def record_from_csl(csl: dict, doi: str) -> Record:
         authors=authors, key_name=key_name, title=title,
         publisher=clean_text(csl.get("publisher")),
         address=clean_text(csl.get("publisher-place") or csl.get("publisher-location")),
-        year=year, url=f"https://doi.org/{doi}", isbn=isbn, doi=doi,
+        year=year, url=f"https://doi.org/{doi}" if doi else "", isbn=isbn, doi=doi,
         issn=clean_text(_first(issns)),
         container=clean_text(_first(csl.get("container-title"))),
         volume=clean_text(csl.get("volume")),
@@ -430,6 +430,76 @@ def parse_crossref(body: bytes, doi: str) -> Record:
     if not isinstance(message, dict):
         raise RecordError("unexpected JSON structure")
     return record_from_csl(message, doi)
+
+
+def parse_crossref_isbn(body: bytes, isbn13: str) -> Record:
+    """Crossref `works?filter=isbn:` answer: the first *book-like* item.
+
+    The ISBN of a book is shared by its chapters, so chapters are skipped.
+    """
+    data = load_json(body)
+    message = data.get("message") if isinstance(data, dict) else None
+    items = message.get("items") if isinstance(message, dict) else None
+    if not isinstance(items, list) or not items:
+        raise RecordError("no record found")
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if _CSL_TYPES.get(str(item.get("type", ""))) != "book":
+            continue
+        try:
+            rec = record_from_csl(item, clean_text(item.get("DOI")))
+        except RecordError:
+            continue
+        rec.isbn = isbn13
+        return rec
+    raise RecordError("no book record found")
+
+
+_OPENALEX_TYPES = {
+    "article": "article", "review": "article", "book": "book",
+    "book-chapter": "incollection", "dissertation": "phdthesis",
+}
+
+
+def parse_openalex(body: bytes, doi: str) -> Record:
+    """OpenAlex `works/doi:<doi>` answer (OpenAlex has no ISBN lookup)."""
+    data = load_json(body)
+    if not isinstance(data, dict):
+        raise RecordError("unexpected JSON structure")
+    title = clean_text(data.get("title") or data.get("display_name"))
+    if not title:
+        raise RecordError("record has no title")
+    authors = []
+    for a in data.get("authorships") or []:
+        author = a.get("author") if isinstance(a, dict) else None
+        name = clean_text(author.get("display_name")) if isinstance(author, dict) else ""
+        if name:
+            authors.append(name)
+    year = ""
+    pub_year = data.get("publication_year")
+    if isinstance(pub_year, int) and not isinstance(pub_year, bool) and 0 < pub_year <= 9999:
+        year = str(pub_year)
+    else:
+        year = first_year(data.get("publication_date"))
+    entry_type = _OPENALEX_TYPES.get(clean_text(data.get("type")), "misc")
+    location = data.get("primary_location")
+    source = location.get("source") if isinstance(location, dict) else None
+    source = source if isinstance(source, dict) else {}
+    biblio = data.get("biblio") if isinstance(data.get("biblio"), dict) else {}
+    first_page, last_page = clean_text(biblio.get("first_page")), clean_text(biblio.get("last_page"))
+    pages = first_page if not last_page or last_page == first_page else f"{first_page}-{last_page}"
+    container = ""
+    if entry_type in ("article", "incollection", "inproceedings"):
+        container = clean_text(source.get("display_name"))
+    return Record(
+        entry_type=entry_type, authors=authors,
+        key_name=authors[0].split()[-1] if authors else "", title=title,
+        publisher=clean_text(source.get("host_organization_name")),
+        year=year, url=f"https://doi.org/{doi}", doi=doi,
+        issn=clean_text(source.get("issn_l") or _first(source.get("issn"))),
+        container=container, volume=clean_text(biblio.get("volume")),
+        number=clean_text(biblio.get("issue")), pages=pages)
 
 
 # --------------------------------------------------------------------------
@@ -494,17 +564,22 @@ def sources_for(code: Code) -> list[Source]:
             "&format=json&jscmd=data")
         gb = apply_override(
             f"https://www.googleapis.com/books/v1/volumes?q=isbn:{code.value}")
+        cr = apply_override(
+            f"https://api.crossref.org/works?filter=isbn:{code.value}&rows=20")
         return [
             Source(ol, json_accept, f"GET {ol}", parse_openlibrary),
             Source(gb, json_accept, f"GET {gb}", parse_googlebooks),
+            Source(cr, json_accept, f"GET {cr}", parse_crossref_isbn),
         ]
     quoted = urllib.parse.quote(code.value, safe="/()<>;:-._~")
     csl = "application/vnd.citationstyles.csl+json"
     dx = apply_override(f"https://doi.org/{quoted}")
     cr = apply_override(f"https://api.crossref.org/works/{quoted}")
+    oa = apply_override(f"https://api.openalex.org/works/doi:{quoted}")
     return [
         Source(dx, csl, f"GET {dx} [Accept: {csl}]", parse_csl_json),
         Source(cr, json_accept, f"GET {cr}", parse_crossref),
+        Source(oa, json_accept, f"GET {oa}", parse_openalex),
     ]
 
 

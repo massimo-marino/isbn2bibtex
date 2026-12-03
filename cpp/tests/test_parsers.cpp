@@ -329,12 +329,98 @@ TEST(Crossref, MissingOrNonObjectMessageIsRejected) {
     EXPECT_THROW(parse_crossref("not json", "10.1000/x"), RecordError);
 }
 
+// ---- Crossref by ISBN ---------------------------------------------------------------------------------
+TEST(CrossrefIsbn, SkipsChaptersAndUsesTheBook) {
+    const Record r = parse_crossref_isbn(testutil::kCrossrefIsbnKr, "9780131103627");
+    EXPECT_EQ(r.entry_type, "book");
+    EXPECT_EQ(r.title, "The C Programming Language");
+    EXPECT_EQ(r.key_name, "Kernighan");
+    EXPECT_EQ(r.publisher, "Pearson");
+    EXPECT_EQ(r.address, "Upper Saddle River");
+    EXPECT_EQ(r.year, "1988");
+    EXPECT_EQ(r.isbn, "9780131103627");   // the requested ISBN-13, not the one stored by Crossref
+    EXPECT_EQ(r.doi, "10.1000/kr");
+    EXPECT_EQ(r.url, "https://doi.org/10.1000/kr");
+}
+TEST(CrossrefIsbn, OnlyChaptersMeansNoBookRecord) {
+    EXPECT_THROW(parse_crossref_isbn(R"({"message": {"items": [{"type": "book-chapter", "title": ["T"]}]}})", "1"), RecordError);
+}
+TEST(CrossrefIsbn, NoItemsOrWrongStructureMeansNoRecord) {
+    for (const char* body : {"{}", R"({"message": {}})", R"({"message": {"items": []}})", R"({"message": {"items": {}}})",
+                             R"({"message": []})", "[]", "garbage", "null"})
+        EXPECT_THROW(parse_crossref_isbn(body, "1"), RecordError) << body;
+}
+TEST(CrossrefIsbn, ItemsWithoutTitleOrNotObjectsAreSkipped) {
+    const Record r = parse_crossref_isbn(
+        R"({"message": {"items": [5, null, {"type": "book"}, {"type": "book", "title": ["Good"]}]}})", "1");
+    EXPECT_EQ(r.title, "Good");
+    EXPECT_EQ(r.doi, "");     // no DOI in the item: neither a doi nor a url field
+    EXPECT_EQ(r.url, "");
+}
+
+// ---- OpenAlex ---------------------------------------------------------------------------------------------
+TEST(OpenAlex, ParsesACompleteArticle) {
+    const Record r = parse_openalex(testutil::kOpenAlexNature, "10.1038/nphys1170");
+    EXPECT_EQ(r.entry_type, "article");
+    EXPECT_EQ(r.title, "OpenAlex title");
+    EXPECT_EQ((std::vector<std::string>{"Jane Q. Public", "John Roe"}), r.authors);
+    EXPECT_EQ(r.key_name, "Public");
+    EXPECT_EQ(r.year, "2011");
+    EXPECT_EQ(r.container, "Nature Physics");
+    EXPECT_EQ(r.publisher, "Springer Nature");
+    EXPECT_EQ(r.issn, "1745-2473");
+    EXPECT_EQ(r.volume, "7");
+    EXPECT_EQ(r.number, "2");
+    EXPECT_EQ(r.pages, "100-108");
+    EXPECT_EQ(r.url, "https://doi.org/10.1038/nphys1170");
+    EXPECT_EQ(r.doi, "10.1038/nphys1170");
+    EXPECT_EQ(r.isbn, "");
+}
+TEST(OpenAlex, TypeMapping) {
+    const std::pair<const char*, const char*> cases[] = {{"article", "article"}, {"review", "article"}, {"book", "book"},
+                                                         {"book-chapter", "incollection"}, {"dissertation", "phdthesis"},
+                                                         {"dataset", "misc"}, {"", "misc"}};
+    for (const auto& [type, expected] : cases)
+        EXPECT_EQ(parse_openalex(std::string(R"({"title": "T", "type": ")") + type + "\"}", "10.1000/x").entry_type, expected) << type;
+}
+TEST(OpenAlex, BooksDoNotGetAContainerButChaptersDo) {
+    const std::string src = R"("primary_location": {"source": {"display_name": "Series"}})";
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "type": "book", )" + src + "}", "10.1000/x").container, "");
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "type": "book-chapter", )" + src + "}", "10.1000/x").container, "Series");
+}
+TEST(OpenAlex, TitleFallsBackToDisplayNameAndIsRequired) {
+    EXPECT_EQ(parse_openalex(R"({"display_name": "D"})", "10.1000/x").title, "D");
+    EXPECT_THROW(parse_openalex("{}", "10.1000/x"), RecordError);
+    EXPECT_THROW(parse_openalex(R"({"title": ""})", "10.1000/x"), RecordError);
+}
+TEST(OpenAlex, YearFallsBackToPublicationDateAndRejectsImplausibleValues) {
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "publication_date": "2012-05-01"})", "10.1000/x").year, "2012");
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "publication_year": 99999})", "10.1000/x").year, "");
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "publication_year": -5})", "10.1000/x").year, "");
+}
+TEST(OpenAlex, PagesAndIssnVariants) {
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "biblio": {"first_page": "5", "last_page": "5"}})", "10.1000/x").pages, "5");
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "biblio": {"first_page": "5"}})", "10.1000/x").pages, "5");
+    EXPECT_EQ(parse_openalex(R"({"title": "T", "primary_location": {"source": {"issn": ["1111-2222"]}}})", "10.1000/x").issn,
+              "1111-2222");
+}
+TEST(OpenAlex, WrongTypesAndNonObjectDocumentsAreHandled) {
+    for (const char* body : {"[]", "\"x\"", "1", "garbage"}) EXPECT_THROW(parse_openalex(body, "10.1000/x"), RecordError) << body;
+    const Record r = parse_openalex(
+        R"({"title": "T", "authorships": [null, 5, {"author": null}, {"author": {"display_name": ""}}, {"author": {"display_name": "A B"}}],
+            "primary_location": 5, "biblio": [], "publication_year": "2000"})", "10.1000/x");
+    EXPECT_EQ((std::vector<std::string>{"A B"}), r.authors);
+    EXPECT_EQ(r.publisher, "");
+}
+
 // ---- parse_response dispatch ------------------------------------------------------------------------
 TEST(ParseResponse, DispatchesToTheRightParser) {
     EXPECT_EQ(parse_response(Source::Parser::OpenLibrary, testutil::kOpenLibraryKr, "9780131103627").publisher, "Prentice Hall");
     EXPECT_EQ(parse_response(Source::Parser::GoogleBooks, testutil::kGoogleBooksKr, "9780131103627").year, "1988");
     EXPECT_EQ(parse_response(Source::Parser::CslJson, testutil::kCslNature, "10.1038/nphys1170").volume, "5");
     EXPECT_EQ(parse_response(Source::Parser::Crossref, testutil::kCrossrefNature, "10.1038/nphys1170").year, "2010");
+    EXPECT_EQ(parse_response(Source::Parser::CrossrefIsbn, testutil::kCrossrefIsbnKr, "9780131103627").publisher, "Pearson");
+    EXPECT_EQ(parse_response(Source::Parser::OpenAlex, testutil::kOpenAlexNature, "10.1038/nphys1170").volume, "7");
 }
 TEST(ParseResponse, InvalidEnumValueThrowsInsteadOfFallingOffTheEnd) {
     // UB guard: a switch over an enum without a return after it is UB when the value is out of range.

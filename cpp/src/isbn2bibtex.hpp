@@ -26,7 +26,7 @@ namespace i2b {
 using json = nlohmann::json;
 
 inline constexpr std::string_view kProg = "isbn2bibtex";
-inline constexpr std::string_view kVersion = "2.0.0";
+inline constexpr std::string_view kVersion = "3.0.0";
 inline constexpr long kHttpTimeoutSeconds = 20;
 inline constexpr const char* kOverrideEnv = "ISBN2BIBTEX_ENDPOINT_OVERRIDE";  // testing hook
 inline constexpr double kMaxDelaySeconds = 86400.0;                            // one day
@@ -128,6 +128,10 @@ std::string csl_entry_type(const std::string& type);
 Record record_from_csl(const json& csl, const std::string& doi);
 Record parse_csl_json(const std::string& body, const std::string& doi);
 Record parse_crossref(const std::string& body, const std::string& doi);
+// Crossref `works?filter=isbn:` answer: the first book-like item (chapters sharing the ISBN are skipped).
+Record parse_crossref_isbn(const std::string& body, const std::string& isbn13);
+// OpenAlex `works/doi:<doi>` answer.
+Record parse_openalex(const std::string& body, const std::string& doi);
 
 // ---------------------------------------------------------------------------
 // HTTP (libcurl)
@@ -155,7 +159,7 @@ bool internet_available();
 // Sources and retry logic
 // ---------------------------------------------------------------------------
 struct Source {
-    enum class Parser { OpenLibrary, GoogleBooks, CslJson, Crossref } parser;
+    enum class Parser { OpenLibrary, GoogleBooks, CslJson, Crossref, CrossrefIsbn, OpenAlex } parser;
     std::string url;
     std::string accept;
     std::string label;  // the request as it is logged

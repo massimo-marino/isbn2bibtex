@@ -160,12 +160,12 @@ TEST(Fuzz, JsonParsersNeverCrashOnRandomDocuments) {
     Rng rng;
     static const std::string frag[] = {"{", "}", "[", "]", ",", ":", "\"title\"", "\"authors\"", "\"items\"", "\"volumeInfo\"",
                                        "\"issued\"", "\"date-parts\"", "\"author\"", "\"message\"", "\"ISBN:1\"", "null", "true",
-                                       "0", "-1", "1e999", "\"x\"", "\"\\ud800\"", "18446744073709551615", "[[2020]]", "{}", "[]"};
+                                       "0", "-1", "1e999", "\"x\"", "\"\\ud800\"", "18446744073709551615", "[[2020]]", "{}", "[]", "\"authorships\"", "\"biblio\"", "\"primary_location\"", "\"source\""};
     for (int i = 0; i < 20000; ++i) {
         std::string doc;
         for (std::size_t k = rng.below(25); k > 0; --k) doc += frag[rng.below(std::size(frag))];
         for (auto parser : {Source::Parser::OpenLibrary, Source::Parser::GoogleBooks, Source::Parser::CslJson,
-                            Source::Parser::Crossref}) {
+                            Source::Parser::Crossref, Source::Parser::CrossrefIsbn, Source::Parser::OpenAlex}) {
             try {
                 const Record r = parse_response(parser, doc, "1");
                 (void)render_bibtex(r, cite_key(r));

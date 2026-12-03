@@ -95,8 +95,13 @@ make uninstall PREFIX=$HOME/.local
 4. **Fetches the data**, trying each service in turn and stopping at the first
    one that returns a usable record:
    * ISBN: Open Library (`openlibrary.org/api/books`, gives the place of
-     publication), then Google Books (`googleapis.com/books/v1/volumes`).
-   * DOI: `doi.org` content negotiation (CSL JSON), then the Crossref REST API.
+     publication), then Google Books (`googleapis.com/books/v1/volumes`), then
+     Crossref (`api.crossref.org/works?filter=isbn:`; only book-like items are
+     accepted, because the chapters of a book share its ISBN).
+   * DOI: `doi.org` content negotiation (CSL JSON), then the Crossref REST API
+     (`api.crossref.org/works/<doi>`), then OpenAlex
+     (`api.openalex.org/works/doi:<doi>`).
+   * OpenAlex has no ISBN lookup, so it is part of the DOI chain only.
 5. **Retries** a request only for HTTP **408** and **429**, up to `--retry`
    times, waiting `--delay` seconds between attempts. Every other failure is
    final for that service.

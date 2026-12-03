@@ -417,7 +417,7 @@ struct RunFixture : testing::Test {
 TEST_F(RunFixture, HelpPrintsTheTextWithTheVersionSubstituted) {
     const auto r = go({"--help"});
     EXPECT_EQ(r.rc, kExitOk);
-    EXPECT_NE(r.out.find("isbn2bibtex 2.0.0 - generate BibTeX"), std::string::npos);
+    EXPECT_NE(r.out.find("isbn2bibtex 3.0.0 - generate BibTeX"), std::string::npos);
     EXPECT_EQ(r.out.find("@VERSION@"), std::string::npos);
     EXPECT_NE(r.out.find("EXIT STATUS"), std::string::npos);
     EXPECT_EQ(server.requests().size(), 0u);   // help never touches the network
@@ -425,7 +425,7 @@ TEST_F(RunFixture, HelpPrintsTheTextWithTheVersionSubstituted) {
 TEST_F(RunFixture, VersionPrintsNameAndVersion) {
     const auto r = go({"--version"});
     EXPECT_EQ(r.rc, kExitOk);
-    EXPECT_EQ(r.out, "isbn2bibtex 2.0.0\n");
+    EXPECT_EQ(r.out, "isbn2bibtex 3.0.0\n");
 }
 TEST_F(RunFixture, HelpWinsOverVersionAndOverMissingArguments) {
     const auto r = go({"--version", "--help"});

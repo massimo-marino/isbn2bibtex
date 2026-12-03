@@ -210,30 +210,38 @@ TEST(InternetAvailable, FalseWhenEveryEndpointIsUnreachable) {
 }
 
 // ---- sources_for ------------------------------------------------------------------------------------------
-TEST(SourcesFor, IsbnUsesOpenLibraryThenGoogleBooks) {
+TEST(SourcesFor, IsbnUsesOpenLibraryThenGoogleBooksThenCrossref) {
     EnvGuard env(kOverrideEnv, std::nullopt);
     const auto s = sources_for(kIsbn);
-    ASSERT_EQ(s.size(), 2u);
+    ASSERT_EQ(s.size(), 3u);
     EXPECT_EQ(s[0].parser, Source::Parser::OpenLibrary);
     EXPECT_EQ(s[0].url, "https://openlibrary.org/api/books?bibkeys=ISBN:9780131103627&format=json&jscmd=data");
     EXPECT_EQ(s[0].label, "GET " + s[0].url);
     EXPECT_EQ(s[1].parser, Source::Parser::GoogleBooks);
     EXPECT_EQ(s[1].url, "https://www.googleapis.com/books/v1/volumes?q=isbn:9780131103627");
+    EXPECT_EQ(s[2].parser, Source::Parser::CrossrefIsbn);
+    EXPECT_EQ(s[2].url, "https://api.crossref.org/works?filter=isbn:9780131103627&rows=20");
+    EXPECT_EQ(s[2].label, "GET " + s[2].url);
 }
-TEST(SourcesFor, DoiUsesDoiOrgThenCrossrefAndPercentEncodesTheDoi) {
+TEST(SourcesFor, DoiUsesDoiOrgThenCrossrefThenOpenAlexAndPercentEncodesTheDoi) {
     EnvGuard env(kOverrideEnv, std::nullopt);
     const auto s = sources_for(Code{Code::Kind::Doi, "10.1000/a b#c"});
-    ASSERT_EQ(s.size(), 2u);
+    ASSERT_EQ(s.size(), 3u);
     EXPECT_EQ(s[0].parser, Source::Parser::CslJson);
     EXPECT_EQ(s[0].url, "https://doi.org/10.1000/a%20b%23c");
     EXPECT_EQ(s[0].accept, "application/vnd.citationstyles.csl+json");
     EXPECT_NE(s[0].label.find("[Accept: application/vnd.citationstyles.csl+json]"), std::string::npos);
     EXPECT_EQ(s[1].parser, Source::Parser::Crossref);
     EXPECT_EQ(s[1].url, "https://api.crossref.org/works/10.1000/a%20b%23c");
+    EXPECT_EQ(s[2].parser, Source::Parser::OpenAlex);
+    EXPECT_EQ(s[2].url, "https://api.openalex.org/works/doi:10.1000/a%20b%23c");
+    EXPECT_EQ(s[2].label, "GET " + s[2].url);
 }
 TEST(SourcesFor, UrlsHonourTheOverride) {
     EnvGuard env(kOverrideEnv, "http://127.0.0.1:7");
     EXPECT_EQ(sources_for(kDoi)[1].url, "http://127.0.0.1:7/works/10.1038/nphys1170");
+    EXPECT_EQ(sources_for(kDoi)[2].url, "http://127.0.0.1:7/works/doi:10.1038/nphys1170");
+    EXPECT_EQ(sources_for(kIsbn)[2].url, "http://127.0.0.1:7/works?filter=isbn:9780131103627&rows=20");
 }
 
 // ---- clamp_delay ----------------------------------------------------------------------------------------------
@@ -382,6 +390,62 @@ TEST(Resolve, DoiFallsBackToCrossref) {
     const auto [rec, label] = resolve(kDoi, 0, 0, no_retry_log());
     EXPECT_EQ(rec.title, "Crossref title");
     EXPECT_NE(label.find("/works/"), std::string::npos);
+}
+TEST(Resolve, IsbnFallsBackToCrossrefWhenOpenLibraryAndGoogleBooksFail) {
+    FakeServer server([](const Request& r) -> Reply {
+        if (r.target.starts_with("/api/books")) return Reply(500, "");
+        if (r.target.starts_with("/books/v1/volumes")) return Reply(200, R"({"totalItems": 0})");
+        return standard_handler()(r);
+    });
+    EnvGuard env(kOverrideEnv, server.base());
+    const auto [rec, label] = resolve(kIsbn, 0, 0, no_retry_log());
+    EXPECT_EQ(rec.publisher, "Pearson");
+    EXPECT_EQ(rec.address, "Upper Saddle River");
+    EXPECT_EQ(rec.isbn, "9780131103627");
+    EXPECT_NE(label.find("/works?filter=isbn:9780131103627"), std::string::npos) << label;
+}
+TEST(Resolve, DoiFallsBackToOpenAlexWhenDoiOrgAndCrossrefFail) {
+    FakeServer server([](const Request& r) -> Reply {
+        if (r.target.starts_with("/10.") || r.target.starts_with("/works/10.")) return Reply(404, "");
+        return standard_handler()(r);
+    });
+    EnvGuard env(kOverrideEnv, server.base());
+    const auto [rec, label] = resolve(kDoi, 0, 0, no_retry_log());
+    EXPECT_EQ(rec.title, "OpenAlex title");
+    EXPECT_NE(label.find("/works/doi:10.1038/nphys1170"), std::string::npos) << label;
+}
+TEST(Resolve, OpenAlexIsNotContactedWhenAnEarlierSourceSucceeds) {
+    FakeServer server(standard_handler());
+    EnvGuard env(kOverrideEnv, server.base());
+    resolve(kDoi, 0, 0, no_retry_log());
+    EXPECT_EQ(server.count_target_prefix("/works/doi:"), 0u);
+}
+TEST(Resolve, EveryDoiSourceFailingListsAllThreeRequests) {
+    FakeServer server([](const Request&) { return Reply(404, ""); });
+    EnvGuard env(kOverrideEnv, server.base());
+    try {
+        resolve(kDoi, 0, 0, no_retry_log());
+        FAIL();
+    } catch (const FetchError& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("/10.1038/nphys1170"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("/works/10.1038/nphys1170"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("/works/doi:10.1038/nphys1170"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("HTTP 404 Not Found"), std::string::npos) << msg;
+    }
+}
+TEST(Resolve, EveryIsbnSourceFailingListsAllThreeRequests) {
+    FakeServer server([](const Request&) { return Reply(404, ""); });
+    EnvGuard env(kOverrideEnv, server.base());
+    try {
+        resolve(kIsbn, 0, 0, no_retry_log());
+        FAIL();
+    } catch (const FetchError& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("/api/books"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("/books/v1/volumes"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("/works?filter=isbn:"), std::string::npos) << msg;
+    }
 }
 TEST(Resolve, LabelMentionsRetriesThatWereNeeded) {
     std::atomic<int> calls{0};

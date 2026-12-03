@@ -4,6 +4,8 @@
 0-262-03384-4        # CLRS, ISBN-10
 978-1-57-955008-0    # Stephen Wolfram, A New Kind of Science
 979-8146299457       # Godin & Lemire, Introduction to Machine Learning and Artificial Intelligence with Python, ISBN-13
+978-1-4419-0876-6    # Frank O'Brien, The Apollo Guidance Computer: Architecture and Operation
+978-3-032-28881-3    # Laura Baudis, Introduction to Dark Matter
 
 # papers
 10.1038/nature14539
