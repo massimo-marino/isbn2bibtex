@@ -57,20 +57,43 @@ isbn2bibtex --version
      publication), then Google Books (`googleapis.com/books/v1/volumes`), then
      Crossref (`api.crossref.org/works?filter=isbn:`; only book-like items are
      accepted, because the chapters of a book share its ISBN).
-   * DOI: `doi.org` content negotiation (CSL JSON), then the Crossref REST API
-     (`api.crossref.org/works/<doi>`), then OpenAlex
-     (`api.openalex.org/works/doi:<doi>`).
+   * DOI, in this order:
+     1. **`GET https://doi.org/<doi>` with `Accept: application/x-bibtex`**
+        (DOI content negotiation): the server returns a complete, ready-to-use
+        BibTeX entry, so **no JSON parsing is needed**. The answer is accepted
+        only if it is exactly one well-formed entry (`@type{key, ...}` with
+        balanced braces); an HTTP error or any other body (an HTML page, JSON,
+        two entries, a truncated entry) counts as a failure of this source.
+     2. Only then: `doi.org` again with `Accept: application/vnd.citationstyles.csl+json`
+        (CSL JSON, rendered by this program), then the Crossref REST API
+        (`api.crossref.org/works/<doi>`), then OpenAlex
+        (`api.openalex.org/works/doi:<doi>`).
    * OpenAlex has no ISBN lookup, so it is part of the DOI chain only.
 5. **Retries** a request only for HTTP **408** and **429**, up to `--retry`
    times, waiting `--delay` seconds between attempts.
 6. **Builds the BibTeX entry** with at least `author`, `title`, `publisher`,
-   `address`, `year`, `url` and `isbn` (a field the service does not provide is
-   written empty, e.g. `address` for Google Books records and `isbn` for journal
-   articles). DOI records of journal articles also get `journal`, `volume`,
-   `number`, `pages`, `issn` and `doi`. The entry type is `@book`, `@article`,
+   `address`, `year`, `url`, `isbn`, `doi` and `issn`, unless a field is missing
+   or empty: such a field is **left out**, never written as `{}` (e.g. no `address`
+   for Google Books records, no `isbn` for journal articles). Journal records
+   also get `journal`, `volume`, `number` and `pages` when known. Fields are
+   always written one per line in the same order (author, title,
+   journal/booktitle/howpublished, publisher, address, year, month, volume,
+   number, pages, url, isbn, issn, doi). The entry type is `@book`, `@article`,
    `@incollection`, `@inproceedings`, `@phdthesis` or `@misc` depending on the
    record. The cite key is `<surname><year><first-title-word>`; duplicates within
    one run get a numeric suffix.
+
+   An entry obtained from `doi.org` with `Accept: application/x-bibtex` arrives
+   unformatted (typically on one line). It is **pretty-printed in the same layout
+   as every other entry**: one field per line, names lower-cased (`ISSN` →
+   `issn`) and aligned, the fields in the order above, braced or quoted values
+   written as `{value}` with runs of whitespace collapsed, page ranges written
+   with `--`, empty and repeated fields dropped. Values `doi.org` supplies
+   as bare tokens (`month = mar`) stay as they are. Nothing is added: the entry
+   contains exactly the fields `doi.org` provided. The cite key is kept, with a
+   numeric suffix when the same key was already used earlier in the same run
+   (`Smith_2009` → `Smith_20092`). An answer whose fields cannot be parsed counts
+   as a failed request and the JSON fall-backs take over.
 7. **Writes the results:** the entry is appended to the `.bib` file (if
    `--save-to-file`), one log line is written to the log file and to the
    terminal, and at the end **all entries are copied to the clipboard** (also
@@ -78,7 +101,8 @@ isbn2bibtex --version
 
 ### Log lines
 
-Success: `<ISBN-or-DOI>: BibTeX generated with request: <HTTP request>`
+Success: `<ISBN-or-DOI>: BibTeX generated with request: <HTTP request>`, e.g.
+`10.1038/nphys1170: BibTeX generated with request: GET https://doi.org/10.1038/nphys1170 [Accept: application/x-bibtex]`
 
 Failure: `<ISBN-or-DOI>: FAILED: <reason>` — the reason lists every HTTP request
 that failed, with the HTTP code and its description (e.g.
@@ -178,8 +202,21 @@ Sample output entry:
 }
 ```
 
+Sample output for a DOI (the entry exactly as `doi.org` serves it; the real answer is one long line, shown
+wrapped here):
+
+```bibtex
+@article{Smith_2009, title={...}, volume={5}, ISSN={1745-2481}, url={http://dx.doi.org/10.1038/nphys1170},
+  DOI={10.1038/nphys1170}, number={3}, journal={Nature Physics}, publisher={...}, author={...}, year={2009},
+  month=mar, pages={190--196} }
+```
+
 ## 5. Notes
 
+* **Unit tests** (no network needed; a local HTTP server plays doi.org):
+  `python3 -m unittest -v test_isbn2bibtex_bibtex` in this directory. They cover the BibTeX-by-content-negotiation
+  path for DOIs: request/headers, pretty-printed output, validation of the answer, fall-back to the JSON sources,
+  retries, unique cite keys and the command line.
 * The data come from third-party services; their coverage and quality vary, so
   check the entries (especially `address`, which not every service provides).
 * Testing hook: if the environment variable `ISBN2BIBTEX_ENDPOINT_OVERRIDE` is

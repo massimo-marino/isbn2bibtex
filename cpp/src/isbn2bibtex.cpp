@@ -534,38 +534,112 @@ std::string cite_key(const Record& rec) {
     return surname + year + word;
 }
 
+namespace {
+
+// [begin, end) of the cite key when `e` is exactly one entry "@type{key, ... }" (nullopt otherwise).
+std::optional<std::pair<std::size_t, std::size_t>> entry_key_span(std::string_view e) {
+    if (e.size() < 5 || e.front() != '@' || e.back() != '}') return std::nullopt;
+    std::size_t open = 1;
+    while (open < e.size() && std::isalpha(static_cast<unsigned char>(e[open]))) ++open;
+    if (open == 1 || open >= e.size() || e[open] != '{') return std::nullopt;
+    const std::size_t key_begin = open + 1;
+    std::size_t key_end = key_begin;
+    while (key_end < e.size() && e[key_end] != ',' && e[key_end] != '{' && e[key_end] != '}' && !is_space(e[key_end]))
+        ++key_end;
+    if (key_end == key_begin || key_end >= e.size() || e[key_end] != ',') return std::nullopt;
+
+    // The braces must balance and the entry must close exactly at its last character (one entry only).
+    int depth = 0;
+    for (std::size_t i = open; i < e.size(); ++i) {
+        if (e[i] == '\\') { ++i; continue; }  // escaped character: \{ \} \\ ...
+        if (e[i] == '{') {
+            ++depth;
+        } else if (e[i] == '}') {
+            --depth;
+            if (depth < 0 || (depth == 0 && i + 1 != e.size())) return std::nullopt;
+        }
+    }
+    if (depth != 0) return std::nullopt;
+    return std::make_pair(key_begin, key_end);
+}
+
+std::string unique_key(const std::string& base, std::set<std::string>& used_keys) {
+    std::string key = base;
+    for (int n = 2; used_keys.contains(key); ++n) key = base + std::to_string(n);
+    used_keys.insert(key);
+    return key;
+}
+
+}  // namespace
+
+bool looks_like_bibtex_entry(std::string_view entry) { return entry_key_span(trim(entry)).has_value(); }
+
+std::string bibtex_entry_key(std::string_view entry) {
+    const std::string e = trim(entry);
+    const auto span = entry_key_span(e);
+    return span ? e.substr(span->first, span->second - span->first) : std::string{};
+}
+
+std::string with_bibtex_key(std::string_view entry, std::string_view key) {
+    std::string e = trim(entry);
+    const auto span = entry_key_span(e);
+    if (!span) return e;
+    e.replace(span->first, span->second - span->first, key);
+    return e;
+}
+
+std::string entry_for(const Record& rec, std::set<std::string>& used_keys) {
+    if (rec.served_bibtex.empty()) return render_bibtex(rec, unique_key(cite_key(rec), used_keys));
+    const std::string key = bibtex_entry_key(rec.served_bibtex);
+    if (key.empty()) return rec.served_bibtex;  // not a well-formed single entry: passed through untouched
+    return with_bibtex_key(rec.served_bibtex, unique_key(key, used_keys));
+}
+
+std::string format_entry(std::string_view type, std::string_view key, std::vector<BibField> fields) {
+    static const std::vector<std::string_view> order = {
+        "author", "title",  "journal", "booktitle", "howpublished", "publisher", "address", "year",
+        "month",  "volume", "number",  "pages",     "url",          "isbn",      "issn",    "doi"};
+    const auto rank = [&](const BibField& f) {
+        const auto it = std::ranges::find(order, std::string_view{f.name});
+        return static_cast<std::size_t>(it - order.begin());  // unknown names sort after the known ones
+    };
+    std::ranges::stable_sort(fields, [&](const BibField& a, const BibField& b) { return rank(a) < rank(b); });
+    std::string out = std::format("@{}{{{},\n", type, key);
+    for (const auto& f : fields) {
+        if (f.value.empty() || f.value == "{}") continue;
+        out += std::format("  {:<9} = {},\n", f.name, f.value);
+    }
+    out += "}";
+    return out;
+}
+
 std::string render_bibtex(const Record& rec, const std::string& key) {
-    struct Field { std::string name, value; bool always; };
-    std::vector<Field> fields;
+    std::vector<BibField> fields;
+    const auto add = [&](const char* name, const std::string& value) {
+        if (!value.empty()) fields.push_back({name, "{" + value + "}"});
+    };
 
     std::string authors;
     for (const auto& a : rec.authors) authors += (authors.empty() ? "" : " and ") + bib_author(a);
-    fields.push_back({"author", authors, true});
-    fields.push_back({"title", bib_escape(rec.title), true});
+    add("author", authors);
+    add("title", bib_escape(rec.title));
     if (!rec.container.empty()) {
         const char* name = rec.entry_type == "article" ? "journal"
                          : (rec.entry_type == "incollection" || rec.entry_type == "inproceedings") ? "booktitle"
                                                                                                     : "howpublished";
-        fields.push_back({name, bib_escape(rec.container), false});
+        add(name, bib_escape(rec.container));
     }
-    fields.push_back({"publisher", bib_escape(rec.publisher), true});
-    fields.push_back({"address", bib_escape(rec.address), true});
-    fields.push_back({"year", strip_braces(rec.year), true});
-    fields.push_back({"volume", bib_escape(rec.volume), false});
-    fields.push_back({"number", bib_escape(rec.number), false});
-    fields.push_back({"pages", strip_braces(normalize_page_dashes(rec.pages)), false});
-    fields.push_back({"url", strip_braces(rec.url), true});
-    fields.push_back({"isbn", strip_braces(rec.isbn), true});
-    fields.push_back({"issn", strip_braces(rec.issn), false});
-    fields.push_back({"doi", strip_braces(rec.doi), false});
-
-    std::string out = std::format("@{}{{{},\n", rec.entry_type, key);
-    for (const auto& f : fields) {
-        if (f.value.empty() && !f.always) continue;
-        out += std::format("  {:<9} = {{{}}},\n", f.name, f.value);
-    }
-    out += "}";
-    return out;
+    add("publisher", bib_escape(rec.publisher));
+    add("address", bib_escape(rec.address));
+    add("year", strip_braces(rec.year));
+    add("volume", bib_escape(rec.volume));
+    add("number", bib_escape(rec.number));
+    add("pages", strip_braces(normalize_page_dashes(rec.pages)));
+    add("url", strip_braces(rec.url));
+    add("isbn", strip_braces(rec.isbn));
+    add("issn", strip_braces(rec.issn));
+    add("doi", strip_braces(rec.doi));
+    return format_entry(rec.entry_type, key, std::move(fields));
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +884,96 @@ Record parse_openalex(const std::string& body, const std::string& doi) {
     return r;
 }
 
+namespace {
+
+// Splits the inside of one well-formed entry (the part after "@type{key") into fields. Returns nullopt when a field
+// is malformed (no name, no '=', unbalanced braces or quotes).
+std::optional<std::vector<BibField>> split_bibtex_fields(std::string_view rest) {
+    std::vector<BibField> fields;
+    std::size_t i = 0;
+    const auto skip = [&] {
+        while (i < rest.size() && (std::isspace(static_cast<unsigned char>(rest[i])) || rest[i] == ',')) ++i;
+    };
+    const auto collapse = [](std::string_view s) {
+        std::string out;
+        bool space = false;
+        for (const char c : s) {
+            if (std::isspace(static_cast<unsigned char>(c))) { space = !out.empty(); continue; }
+            if (space) out += ' ';
+            space = false;
+            out += c;
+        }
+        return out;
+    };
+    for (skip(); i < rest.size(); skip()) {
+        const std::size_t eq = rest.find('=', i);
+        if (eq == std::string_view::npos) return std::nullopt;
+        const std::string name = to_lower(trim(rest.substr(i, eq - i)));
+        if (name.empty() || !std::ranges::all_of(name, [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-' || c == ':'; }))
+            return std::nullopt;
+        i = eq + 1;
+        const std::size_t begin = i;
+        int depth = 0;
+        bool quoted = false;
+        for (; i < rest.size(); ++i) {
+            const char c = rest[i];
+            if (c == '\\') { ++i; continue; }
+            if (quoted) { if (c == '"') quoted = false; continue; }
+            if (c == '{') ++depth;
+            else if (c == '}') { if (--depth < 0) return std::nullopt; }
+            else if (c == '"' && depth == 0) quoted = true;
+            else if (c == ',' && depth == 0) break;
+        }
+        if (depth != 0 || quoted) return std::nullopt;
+        const std::string raw = trim(rest.substr(begin, std::min(i, rest.size()) - begin));
+        if (raw.empty()) continue;
+
+        // A value that is one braced or quoted group is unwrapped; anything else (month=mar, a # concatenation) stays bare.
+        bool group = false;
+        if (raw.front() == '{' || raw.front() == '"') {
+            int d = 0;
+            std::size_t closing = std::string::npos;
+            for (std::size_t k = 0; k < raw.size() && closing == std::string::npos; ++k) {
+                const char c = raw[k];
+                if (c == '\\') { ++k; continue; }
+                if (raw.front() == '"') { if (c == '"' && k > 0) closing = k; continue; }
+                if (c == '{') ++d;
+                else if (c == '}' && --d == 0) closing = k;
+            }
+            group = closing == raw.size() - 1;
+        }
+        std::string value;
+        if (group) value = collapse(std::string_view{raw}.substr(1, raw.size() - 2));
+        else if (std::ranges::all_of(raw, [](unsigned char c) { return std::isdigit(c); })) value = raw;
+        else { if (!std::ranges::any_of(fields, [&](const BibField& f) { return f.name == name; })) fields.push_back({name, raw}); continue; }
+        if (value.empty()) continue;
+        if (name == "pages") value = normalize_page_dashes(value);
+        if (!std::ranges::any_of(fields, [&](const BibField& f) { return f.name == name; }))
+            fields.push_back({name, "{" + value + "}"});
+    }
+    return fields;
+}
+
+}  // namespace
+
+Record parse_bibtex_entry(const std::string& body, const std::string& doi) {
+    std::string_view v = body;
+    if (v.starts_with("\xEF\xBB\xBF")) v.remove_prefix(3);
+    const std::string entry = trim(v);
+    const auto span = entry_key_span(entry);
+    if (!span) throw RecordError("response is not a single BibTeX entry");
+    // entry_key_span() guarantees the form "@type{key ... }": the fields lie between the key and the last '}'.
+    const std::string_view rest = std::string_view{entry}.substr(span->second, entry.size() - 1 - span->second);
+    auto fields = split_bibtex_fields(rest);
+    if (!fields) throw RecordError("response is not a single BibTeX entry");
+    Record r;
+    r.entry_type = to_lower(entry.substr(1, entry.find('{') - 1));
+    r.served_bibtex = format_entry(r.entry_type, entry.substr(span->first, span->second - span->first), std::move(*fields));
+    r.doi = doi;
+    r.url = "https://doi.org/" + doi;
+    return r;
+}
+
 // ---------------------------------------------------------------------------
 // HTTP (libcurl)
 // ---------------------------------------------------------------------------
@@ -923,10 +1087,14 @@ std::vector<Source> sources_for(const Code& code) {
     }
     const std::string quoted = percent_encode(code.value);
     const std::string csl = "application/vnd.citationstyles.csl+json";
+    const std::string bibtex = "application/x-bibtex";
     const auto dx = apply_override("https://doi.org/" + quoted);
     const auto cr = apply_override("https://api.crossref.org/works/" + quoted);
     const auto oa = apply_override("https://api.openalex.org/works/doi:" + quoted);
-    return {{Source::Parser::CslJson, dx, csl, std::format("GET {} [Accept: {}]", dx, csl)},
+    // doi.org content negotiation: the first request returns a ready-made BibTeX entry (no JSON parsing); the
+    // remaining sources only run when it fails.
+    return {{Source::Parser::Bibtex, dx, bibtex, std::format("GET {} [Accept: {}]", dx, bibtex)},
+            {Source::Parser::CslJson, dx, csl, std::format("GET {} [Accept: {}]", dx, csl)},
             {Source::Parser::Crossref, cr, json_accept, "GET " + cr},
             {Source::Parser::OpenAlex, oa, json_accept, "GET " + oa}};
 }
@@ -966,6 +1134,7 @@ Record parse_response(Source::Parser parser, const std::string& body, const std:
         case Source::Parser::Crossref: return parse_crossref(body, value);
         case Source::Parser::CrossrefIsbn: return parse_crossref_isbn(body, value);
         case Source::Parser::OpenAlex: return parse_openalex(body, value);
+        case Source::Parser::Bibtex: return parse_bibtex_entry(body, value);
     }
     throw RecordError("internal error");
 }
@@ -1003,6 +1172,7 @@ std::pair<Record, std::string> resolve(const Code& code, int max_retries, double
 // Clipboard (wl-copy, xclip or xsel)
 // ---------------------------------------------------------------------------
 bool pipe_to(const char* command, const std::string& text) {
+    signal(SIGPIPE, SIG_IGN);  // a command that exits without reading its input must not kill us
     FILE* p = popen(command, "w");
     if (!p) return false;
     std::fwrite(text.data(), 1, text.size(), p);
@@ -1208,12 +1378,7 @@ int run(const std::vector<std::string>& argv) {
             continue;
         }
 
-        const std::string base = cite_key(record);
-        std::string key = base;
-        for (int n = 2; used_keys.contains(key); ++n) key = base + std::to_string(n);
-        used_keys.insert(key);
-
-        const std::string bibtex = render_bibtex(record, key);
+        const std::string bibtex = entry_for(record, used_keys);
         entries.push_back(bibtex);
         if (bib) bib << bibtex << "\n\n" << std::flush;
         reporter.line(std::format("{}: BibTeX generated with request: {}", shown, request));

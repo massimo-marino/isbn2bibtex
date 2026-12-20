@@ -26,7 +26,7 @@ namespace i2b {
 using json = nlohmann::json;
 
 inline constexpr std::string_view kProg = "isbn2bibtex";
-inline constexpr std::string_view kVersion = "3.0.0";
+inline constexpr std::string_view kVersion = "3.1.0";
 inline constexpr long kHttpTimeoutSeconds = 20;
 inline constexpr const char* kOverrideEnv = "ISBN2BIBTEX_ENDPOINT_OVERRIDE";  // testing hook
 inline constexpr double kMaxDelaySeconds = 86400.0;                            // one day
@@ -106,9 +106,31 @@ struct Record {
     std::string title, publisher, address, year, url, isbn, doi, issn;
     std::string container;             // journal or book title
     std::string volume, number, pages;
+    // A complete entry served by doi.org for `Accept: application/x-bibtex`, already re-formatted in the same
+    // layout as every other entry. When set it is used as is (apart from a possible cite key change that keeps
+    // keys unique within one run).
+    std::string served_bibtex;
 };
 
 std::string cite_key(const Record& rec);
+// True when `entry` (after trimming) is exactly one BibTeX entry "@type{key, ... }" with balanced braces.
+bool looks_like_bibtex_entry(std::string_view entry);
+// The cite key of such an entry; empty when `entry` is not a single well-formed entry.
+std::string bibtex_entry_key(std::string_view entry);
+// `entry` with its cite key replaced; unchanged when `entry` is not a single well-formed entry.
+std::string with_bibtex_key(std::string_view entry, std::string_view key);
+// The BibTeX text of `rec`: the entry served by doi.org, or one rendered from the fields. Its cite key is made
+// unique against `used_keys` (a numeric suffix is appended) and recorded there.
+std::string entry_for(const Record& rec, std::set<std::string>& used_keys);
+// One BibTeX field; `value` keeps its delimiters ("{...}") or is a bare token such as a month name.
+struct BibField {
+    std::string name, value;
+};
+// The one layout used for every entry: "@type{key,", then one "  name      = value," line per field (names
+// padded to 9 columns), then "}". Fields are put in a fixed order (author, title, journal/booktitle/howpublished,
+// publisher, address, year, month, volume, number, pages, url, isbn, issn, doi, then any others as given).
+// Fields with an empty value are left out.
+std::string format_entry(std::string_view type, std::string_view key, std::vector<BibField> fields);
 std::string render_bibtex(const Record& rec, const std::string& key);
 
 // ---------------------------------------------------------------------------
@@ -132,6 +154,8 @@ Record parse_crossref(const std::string& body, const std::string& doi);
 Record parse_crossref_isbn(const std::string& body, const std::string& isbn13);
 // OpenAlex `works/doi:<doi>` answer.
 Record parse_openalex(const std::string& body, const std::string& doi);
+// doi.org answer to `Accept: application/x-bibtex`: a ready-made BibTeX entry, no JSON involved.
+Record parse_bibtex_entry(const std::string& body, const std::string& doi);
 
 // ---------------------------------------------------------------------------
 // HTTP (libcurl)
@@ -159,7 +183,7 @@ bool internet_available();
 // Sources and retry logic
 // ---------------------------------------------------------------------------
 struct Source {
-    enum class Parser { OpenLibrary, GoogleBooks, CslJson, Crossref, CrossrefIsbn, OpenAlex } parser;
+    enum class Parser { OpenLibrary, GoogleBooks, CslJson, Crossref, CrossrefIsbn, OpenAlex, Bibtex } parser;
     std::string url;
     std::string accept;
     std::string label;  // the request as it is logged

@@ -1,19 +1,20 @@
 # isbn2bibtex — C++23 port with a GoogleTest suite and gcov coverage
 
 `isbn2bibtex` turns ISBN-10 / ISBN-13 / DOI codes into BibTeX entries (Open Library, Google Books and
-Crossref for ISBNs; doi.org, Crossref and OpenAlex for DOIs). This repository contains the program, a unit-test suite written with
+Crossref for ISBNs; for DOIs a ready-made BibTeX entry from doi.org through content negotiation
+(`Accept: application/x-bibtex`), then doi.org CSL JSON, Crossref and OpenAlex as fall-backs). This repository contains the program, a unit-test suite written with
 GoogleTest, and everything needed to measure code coverage with `gcov`.
 
 **Target platform:** Ubuntu 24.04 LTS or later, g++ ≥ 13, C++23. No other platform is supported.
 
-Results of the last run (Ubuntu 24.04.5, g++ 13.3, 330 tests, all passing, also clean under ASan + UBSan):
+Results of the last run (Ubuntu 24.04.5, g++ 13.3, 361 tests, all passing, also clean under ASan + UBSan):
 
 | Metric | Result |
 |---|---|
-| Lines | **98.6 %** (791 / 802) |
-| Functions | **100 %** (80 / 80) |
-| Branches, exception edges excluded | **95.2 %** (1333 / 1400) |
-| Branches, raw gcov (includes hidden `throw` edges of every `std::string`/`std::format` call) | 67.3 % |
+| Lines | **98.5 %** (971 / 986) |
+| Functions | **100 %** (100 / 100) |
+| Branches, exception edges excluded | **92.0 %** (1828 / 1988) |
+| Branches, raw gcov (includes hidden `throw` edges of every `std::string`/`std::format` call) | 68.6 % |
 
 The only lines gcov still reports as unexecuted are the closing `}` of a few functions (`=====` in the gcov
 output: compiler-generated exception clean-up, unreachable without a throwing destructor) and the declaration
@@ -36,8 +37,8 @@ tests/
   test_strings.cpp        trim, quotes, UTF-8, percent-encoding
   test_code_parsing.cpp   ISBN/DOI parsing and check digits
   test_text_bibtex.cpp    HTML/markup cleaning, ASCII folding, cite keys, BibTeX rendering
-  test_parsers.cpp        JSON parsers (Open Library, Google Books, CSL-JSON, Crossref, OpenAlex)
-  test_http.cpp           libcurl layer, retries, endpoint override, source fallback
+  test_parsers.cpp        response parsers (Open Library, Google Books, CSL-JSON, Crossref, OpenAlex, doi.org BibTeX entries, cite-key handling)
+  test_http.cpp           libcurl layer, retries, endpoint override, source order and fallback (incl. the DOI `x-bibtex` request)
   test_cli.cpp            option parsing, files, run(), clipboard, error guards
   test_robustness.cpp     deterministic fuzzing and large-input crash guards
   test_e2e.cpp            runs the real binary (covers main.cpp)

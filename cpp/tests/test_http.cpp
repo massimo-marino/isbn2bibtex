@@ -223,24 +223,42 @@ TEST(SourcesFor, IsbnUsesOpenLibraryThenGoogleBooksThenCrossref) {
     EXPECT_EQ(s[2].url, "https://api.crossref.org/works?filter=isbn:9780131103627&rows=20");
     EXPECT_EQ(s[2].label, "GET " + s[2].url);
 }
-TEST(SourcesFor, DoiUsesDoiOrgThenCrossrefThenOpenAlexAndPercentEncodesTheDoi) {
+TEST(SourcesFor, DoiAsksDoiOrgForBibtexFirstThenCslJsonCrossrefOpenAlexAndPercentEncodesTheDoi) {
     EnvGuard env(kOverrideEnv, std::nullopt);
     const auto s = sources_for(Code{Code::Kind::Doi, "10.1000/a b#c"});
-    ASSERT_EQ(s.size(), 3u);
-    EXPECT_EQ(s[0].parser, Source::Parser::CslJson);
+    ASSERT_EQ(s.size(), 4u);
+    EXPECT_EQ(s[0].parser, Source::Parser::Bibtex);
     EXPECT_EQ(s[0].url, "https://doi.org/10.1000/a%20b%23c");
-    EXPECT_EQ(s[0].accept, "application/vnd.citationstyles.csl+json");
-    EXPECT_NE(s[0].label.find("[Accept: application/vnd.citationstyles.csl+json]"), std::string::npos);
-    EXPECT_EQ(s[1].parser, Source::Parser::Crossref);
-    EXPECT_EQ(s[1].url, "https://api.crossref.org/works/10.1000/a%20b%23c");
-    EXPECT_EQ(s[2].parser, Source::Parser::OpenAlex);
-    EXPECT_EQ(s[2].url, "https://api.openalex.org/works/doi:10.1000/a%20b%23c");
-    EXPECT_EQ(s[2].label, "GET " + s[2].url);
+    EXPECT_EQ(s[0].accept, "application/x-bibtex");
+    EXPECT_EQ(s[0].label, "GET https://doi.org/10.1000/a%20b%23c [Accept: application/x-bibtex]");
+    EXPECT_EQ(s[1].parser, Source::Parser::CslJson);
+    EXPECT_EQ(s[1].url, "https://doi.org/10.1000/a%20b%23c");
+    EXPECT_EQ(s[1].accept, "application/vnd.citationstyles.csl+json");
+    EXPECT_NE(s[1].label.find("[Accept: application/vnd.citationstyles.csl+json]"), std::string::npos);
+    EXPECT_EQ(s[2].parser, Source::Parser::Crossref);
+    EXPECT_EQ(s[2].url, "https://api.crossref.org/works/10.1000/a%20b%23c");
+    EXPECT_EQ(s[3].parser, Source::Parser::OpenAlex);
+    EXPECT_EQ(s[3].url, "https://api.openalex.org/works/doi:10.1000/a%20b%23c");
+    EXPECT_EQ(s[3].label, "GET " + s[3].url);
+}
+TEST(SourcesFor, IsbnSourcesNeverAskForBibtex) {
+    EnvGuard env(kOverrideEnv, std::nullopt);
+    for (const auto& s : sources_for(kIsbn)) {
+        EXPECT_NE(s.parser, Source::Parser::Bibtex);
+        EXPECT_NE(s.accept, "application/x-bibtex");
+    }
+}
+TEST(SourcesFor, TheBibtexRequestUsesTheDoiAsItIsWrittenInTheUrlPath) {
+    EnvGuard env(kOverrideEnv, std::nullopt);
+    EXPECT_EQ(sources_for(kDoi)[0].url, "https://doi.org/10.1038/nphys1170");   // https://doi.org/{DOI}
+    EXPECT_EQ(sources_for(Code{Code::Kind::Doi, "10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-O"})[0].url,
+              "https://doi.org/10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-O");
 }
 TEST(SourcesFor, UrlsHonourTheOverride) {
     EnvGuard env(kOverrideEnv, "http://127.0.0.1:7");
-    EXPECT_EQ(sources_for(kDoi)[1].url, "http://127.0.0.1:7/works/10.1038/nphys1170");
-    EXPECT_EQ(sources_for(kDoi)[2].url, "http://127.0.0.1:7/works/doi:10.1038/nphys1170");
+    EXPECT_EQ(sources_for(kDoi)[0].url, "http://127.0.0.1:7/10.1038/nphys1170");
+    EXPECT_EQ(sources_for(kDoi)[2].url, "http://127.0.0.1:7/works/10.1038/nphys1170");
+    EXPECT_EQ(sources_for(kDoi)[3].url, "http://127.0.0.1:7/works/doi:10.1038/nphys1170");
     EXPECT_EQ(sources_for(kIsbn)[2].url, "http://127.0.0.1:7/works?filter=isbn:9780131103627&rows=20");
 }
 
@@ -373,17 +391,99 @@ TEST(Resolve, FallsBackWhenOpenLibraryFailsWithHttpErrorGarbageOrHangUp) {
         EXPECT_NE(resolve(kIsbn, 0, 0, no_retry_log()).second.find("/books/v1"), std::string::npos);
     }
 }
-TEST(Resolve, DoiFromDoiOrgSendsTheCslAcceptHeader) {
+TEST(Resolve, DoiGetsTheBibtexEntryDirectlyFromDoiOrg) {
     FakeServer server(standard_handler());
     EnvGuard env(kOverrideEnv, server.base());
     const auto [rec, label] = resolve(kDoi, 0, 0, no_retry_log());
+    EXPECT_EQ(rec.served_bibtex, kBibtexNaturePretty);
+    EXPECT_NE(label.find("/10.1038/nphys1170 [Accept: application/x-bibtex]"), std::string::npos) << label;
+    ASSERT_EQ(server.requests().size(), 1u);                                   // nothing else is contacted
+    EXPECT_EQ(server.requests()[0].method, "GET");
+    EXPECT_EQ(server.requests()[0].target, "/10.1038/nphys1170");
+    EXPECT_EQ(server.requests()[0].accept, "application/x-bibtex");
+}
+TEST(Resolve, DoiFallsBackToCslJsonWhenDoiOrgCannotProduceBibtex) {
+    const std::vector<Reply> bad = {Reply(404, ""), Reply(406, "Not Acceptable"), Reply(500, ""), Reply(200, "<html>oops</html>"),
+                                    Reply(200, ""), Reply(200, "{\"title\": \"json\"}"), Reply::HangUp(),
+                                    Reply(200, "@article{k, title={unbalanced}"),
+                                    Reply(200, "@article{a, x={1}}\n@article{b, x={2}}")};
+    for (const Reply& reply : bad) {
+        FakeServer server([&](const Request& r) -> Reply {
+            if (r.accept == "application/x-bibtex") return reply;
+            return standard_handler()(r);
+        });
+        EnvGuard env(kOverrideEnv, server.base());
+        const auto [rec, label] = resolve(kDoi, 0, 0, no_retry_log());
+        EXPECT_TRUE(rec.served_bibtex.empty()) << reply.body;
+        EXPECT_EQ(rec.container, "Nature Physics") << reply.body;                  // the CSL JSON record
+        EXPECT_NE(label.find("[Accept: application/vnd.citationstyles.csl+json]"), std::string::npos) << label;
+        ASSERT_EQ(server.requests().size(), 2u) << reply.body;
+        EXPECT_EQ(server.requests()[0].accept, "application/x-bibtex");            // asked first
+        EXPECT_EQ(server.requests()[1].accept, "application/vnd.citationstyles.csl+json");
+    }
+}
+TEST(Resolve, BibtexRequestIsRetriedOnlyFor408And429) {
+    std::atomic<int> calls{0};
+    FakeServer server([&](const Request& r) -> Reply {
+        if (r.accept == "application/x-bibtex" && ++calls <= 2) return Reply(429, "");
+        return standard_handler()(r);
+    });
+    EnvGuard env(kOverrideEnv, server.base());
+    std::vector<std::string> log;
+    const auto [rec, label] = resolve(kDoi, 3, 0, [&](const Source& s, int n, const std::string& why) {
+        log.push_back(std::to_string(n) + " " + why + " " + s.accept);
+    });
+    EXPECT_FALSE(rec.served_bibtex.empty());
+    EXPECT_NE(label.find("(succeeded on retry attempt 2 of 3)"), std::string::npos) << label;
+    EXPECT_EQ(log, (std::vector<std::string>{"1 HTTP 429 Too Many Requests application/x-bibtex",
+                                             "2 HTTP 429 Too Many Requests application/x-bibtex"}));
+}
+TEST(Resolve, ANotFoundBibtexAnswerIsNotRetried) {
+    FakeServer server([](const Request& r) -> Reply {
+        if (r.accept == "application/x-bibtex") return Reply(404, "");
+        return standard_handler()(r);
+    });
+    EnvGuard env(kOverrideEnv, server.base());
+    resolve(kDoi, 5, 0, no_retry_log());
+    std::size_t bibtex_requests = 0;
+    for (const auto& r : server.requests()) bibtex_requests += r.accept == "application/x-bibtex";
+    EXPECT_EQ(bibtex_requests, 1u);
+}
+TEST(Resolve, IsbnLookupsNeverSendTheBibtexAcceptHeader) {
+    FakeServer server(standard_handler());
+    EnvGuard env(kOverrideEnv, server.base());
+    resolve(kIsbn, 0, 0, no_retry_log());
+    for (const auto& r : server.requests()) EXPECT_NE(r.accept, "application/x-bibtex");
+}
+TEST(Resolve, FailureReasonListsTheBibtexRequestAndWhyItWasRejected) {
+    FakeServer server([](const Request& r) -> Reply {
+        if (r.accept == "application/x-bibtex") return Reply(200, "<html></html>");
+        return Reply(404, "");
+    });
+    EnvGuard env(kOverrideEnv, server.base());
+    try {
+        resolve(kDoi, 0, 0, no_retry_log());
+        FAIL();
+    } catch (const FetchError& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("[Accept: application/x-bibtex] -> response is not a single BibTeX entry"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("/10.1038/nphys1170 [Accept: application/vnd.citationstyles.csl+json] -> HTTP 404 Not Found"),
+                  std::string::npos) << msg;
+    }
+}
+TEST(Resolve, DoiFromCslJsonKeepsWorkingWhenBibtexIsUnavailable) {
+    FakeServer server([](const Request& r) -> Reply {
+        if (r.accept == "application/x-bibtex") return Reply(406, "");
+        return standard_handler()(r);
+    });
+    EnvGuard env(kOverrideEnv, server.base());
+    const auto [rec, label] = resolve(kDoi, 0, 0, no_retry_log());
     EXPECT_EQ(rec.container, "Nature Physics");
-    EXPECT_NE(label.find("[Accept: application/vnd.citationstyles.csl+json]"), std::string::npos);
-    EXPECT_EQ(server.requests().at(0).accept, "application/vnd.citationstyles.csl+json");
+    EXPECT_EQ(server.requests().back().accept, "application/vnd.citationstyles.csl+json");
 }
 TEST(Resolve, DoiFallsBackToCrossref) {
     FakeServer server([](const Request& r) -> Reply {
-        if (r.target.starts_with("/10.")) return Reply(404, "");
+        if (r.target.starts_with("/10.")) return Reply(404, "");   // neither the BibTeX nor the CSL JSON request works
         return standard_handler()(r);
     });
     EnvGuard env(kOverrideEnv, server.base());

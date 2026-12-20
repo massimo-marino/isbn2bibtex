@@ -94,6 +94,8 @@ extern const char* const kOpenLibraryKr;     // ISBN 9780131103627
 extern const char* const kGoogleBooksKr;
 extern const char* const kCslNature;         // DOI 10.1038/nphys1170
 extern const char* const kCrossrefNature;
+extern const char* const kBibtexNature;     // doi.org answer to `Accept: application/x-bibtex` (one entry, one line)
+extern const char* const kBibtexNaturePretty;   // the same entry as it must be written out (pretty-printed)
 extern const char* const kCrossrefIsbnKr;    // Crossref works?filter=isbn: answer: a chapter, then the book
 extern const char* const kOpenAlexNature;    // OpenAlex works/doi: answer
 

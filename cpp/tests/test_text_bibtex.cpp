@@ -336,17 +336,39 @@ TEST(RenderBibtex, BookLayoutAndFieldOrder) {
               "  isbn      = {9780131103627},\n"
               "}");
 }
-TEST(RenderBibtex, MandatoryFieldsAreEmittedEvenWhenEmptyOptionalOnesAreNot) {
+TEST(RenderBibtex, MissingOrEmptyFieldsAreOmitted) {
     Record r;
     r.title = "T";
-    const std::string out = render_bibtex(r, "k");
-    EXPECT_NE(out.find("author    = {}"), std::string::npos);
-    EXPECT_NE(out.find("publisher = {}"), std::string::npos);
-    EXPECT_NE(out.find("isbn      = {}"), std::string::npos);
-    EXPECT_EQ(out.find("volume"), std::string::npos);
-    EXPECT_EQ(out.find("doi"), std::string::npos);
-    EXPECT_EQ(out.find("issn"), std::string::npos);
-    EXPECT_EQ(out.find("howpublished"), std::string::npos);
+    EXPECT_EQ(render_bibtex(r, "k"), "@book{k,\n  title     = {T},\n}");
+    r.title.clear();
+    EXPECT_EQ(render_bibtex(r, "k"), "@book{k,\n}");
+}
+TEST(RenderBibtex, EveryFieldIsWrittenWhenPresentInTheDocumentedOrder) {
+    Record r;
+    r.entry_type = "article";
+    r.authors = {"Doe, Jane"};
+    r.title = "T";
+    r.container = "J";
+    r.publisher = "P";
+    r.address = "A";
+    r.year = "2001";
+    r.volume = "1";
+    r.number = "2";
+    r.pages = "3-4";
+    r.url = "https://x.org";
+    r.isbn = "9780131103627";
+    r.issn = "1234-5678";
+    r.doi = "10.1000/x";
+    EXPECT_EQ(render_bibtex(r, "k"),
+              "@article{k,\n  author    = {Doe, Jane},\n  title     = {T},\n  journal   = {J},\n  publisher = {P},\n"
+              "  address   = {A},\n  year      = {2001},\n  volume    = {1},\n  number    = {2},\n  pages     = {3--4},\n"
+              "  url       = {https://x.org},\n  isbn      = {9780131103627},\n  issn      = {1234-5678},\n"
+              "  doi       = {10.1000/x},\n}");
+}
+TEST(FormatEntry, SortsKnownFieldsDropsEmptyOnesAndKeepsUnknownOnesLast) {
+    EXPECT_EQ(format_entry("misc", "k", {{"zzz", "{z}"}, {"doi", "{d}"}, {"title", "{}"}, {"aaa", "{a}"}, {"author", "{x}"},
+                                         {"month", "mar"}, {"year", ""}}),
+              "@misc{k,\n  author    = {x},\n  month     = mar,\n  doi       = {d},\n  zzz       = {z},\n  aaa       = {a},\n}");
 }
 TEST(RenderBibtex, ArticleUsesJournalAndOptionalFields) {
     Record r = sample_book();
@@ -409,7 +431,7 @@ TEST(RenderBibtex, BracesInVerbatimFieldsAreStripped) {
 TEST(RenderBibtex, EmptyAuthorListAndManyAuthors) {
     Record r = sample_book();
     r.authors.clear();
-    EXPECT_NE(render_bibtex(r, "k").find("author    = {}"), std::string::npos);
+    EXPECT_EQ(render_bibtex(r, "k").find("author"), std::string::npos);
     r.authors.assign(1000, "A B");
     const std::string out = render_bibtex(r, "k");
     EXPECT_NE(out.find(" and A B"), std::string::npos);

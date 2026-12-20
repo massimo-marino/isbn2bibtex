@@ -417,7 +417,7 @@ struct RunFixture : testing::Test {
 TEST_F(RunFixture, HelpPrintsTheTextWithTheVersionSubstituted) {
     const auto r = go({"--help"});
     EXPECT_EQ(r.rc, kExitOk);
-    EXPECT_NE(r.out.find("isbn2bibtex 3.0.0 - generate BibTeX"), std::string::npos);
+    EXPECT_NE(r.out.find("isbn2bibtex 3.1.0 - generate BibTeX"), std::string::npos);
     EXPECT_EQ(r.out.find("@VERSION@"), std::string::npos);
     EXPECT_NE(r.out.find("EXIT STATUS"), std::string::npos);
     EXPECT_EQ(server.requests().size(), 0u);   // help never touches the network
@@ -425,7 +425,7 @@ TEST_F(RunFixture, HelpPrintsTheTextWithTheVersionSubstituted) {
 TEST_F(RunFixture, VersionPrintsNameAndVersion) {
     const auto r = go({"--version"});
     EXPECT_EQ(r.rc, kExitOk);
-    EXPECT_EQ(r.out, "isbn2bibtex 3.0.0\n");
+    EXPECT_EQ(r.out, "isbn2bibtex 3.1.0\n");
 }
 TEST_F(RunFixture, HelpWinsOverVersionAndOverMissingArguments) {
     const auto r = go({"--version", "--help"});
@@ -460,7 +460,20 @@ TEST_F(RunFixture, Isbn10InputIsConvertedBeforeLookup) {
     EXPECT_NE(r.out.find("9780131103627:"), std::string::npos);
     EXPECT_EQ(server.count_target_prefix("/api/books?bibkeys=ISBN:9780131103627"), 1u);
 }
-TEST_F(RunFixture, DoiIsResolvedThroughDoiOrg) {
+TEST_F(RunFixture, DoiIsResolvedThroughDoiOrgBibtexContentNegotiation) {
+    const auto r = go({"doi:10.1038/nphys1170"});
+    EXPECT_EQ(r.rc, kExitOk);
+    EXPECT_EQ(dir.read("clip.txt"), std::string(kBibtexNaturePretty) + "\n");   // the entry served by doi.org, pretty-printed
+    EXPECT_NE(r.out.find("10.1038/nphys1170: BibTeX generated with request: GET http://127.0.0.1:"), std::string::npos) << r.out;
+    EXPECT_NE(r.out.find("/10.1038/nphys1170 [Accept: application/x-bibtex]"), std::string::npos) << r.out;
+    EXPECT_NE(r.out.find("1 BibTeX entry copied to the clipboard"), std::string::npos);
+}
+TEST_F(RunFixture, DoiIsRenderedFromCslJsonWhenDoiOrgDoesNotServeBibtex) {
+    FakeServer no_bibtex([](const Request& r) -> Reply {
+        if (r.accept == "application/x-bibtex") return Reply(406, "");
+        return standard_handler()(r);
+    });
+    EnvGuard local(kOverrideEnv, no_bibtex.base());
     const auto r = go({"doi:10.1038/nphys1170"});
     EXPECT_EQ(r.rc, kExitOk);
     const std::string clip = dir.read("clip.txt");
@@ -518,7 +531,7 @@ TEST_F(RunFixture, BatchFileMixesSuccessesAndFailuresAndDeduplicatesCiteKeys) {
     const std::string clip = dir.read("clip.txt");
     EXPECT_NE(clip.find("@book{kernighan1988programming,"), std::string::npos) << clip;
     EXPECT_NE(clip.find("@book{kernighan1988programming2,"), std::string::npos) << clip;   // duplicate key gets a suffix
-    EXPECT_NE(clip.find("@article{smith2009quantum,"), std::string::npos);
+    EXPECT_NE(clip.find("@article{Smith_2009,"), std::string::npos);   // the DOI entry comes straight from doi.org
     EXPECT_NE(r.out.find("3 BibTeX entries copied to the clipboard"), std::string::npos);
     EXPECT_TRUE(dir.exists("codes.log"));    // default log name follows the input file
     EXPECT_FALSE(dir.exists("isbn2bibtex.log"));

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 
 PROG = "isbn2bibtex"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 USER_AGENT = f"{PROG}/{VERSION} (BibTeX generator; +https://github.com/)"
 HTTP_TIMEOUT = 20  # seconds, per request
 RETRYABLE_STATUS = (408, 429)
@@ -209,6 +209,10 @@ class Record:
     volume: str = ""
     number: str = ""
     pages: str = ""
+    # A complete entry served by doi.org for `Accept: application/x-bibtex`, already re-formatted
+    # in the same layout as every other entry. When set it is used as is (apart from a cite key
+    # change that keeps keys unique within one run).
+    served_bibtex: str = ""
 
 
 _TAG = re.compile(r"<[^>]+>")
@@ -270,30 +274,122 @@ def cite_key(rec: Record) -> str:
     return f"{surname}{rec.year}{word}"
 
 
-def render_bibtex(rec: Record, key: str) -> str:
-    fields: list[tuple[str, str, bool]] = []  # (name, value, always_present)
-    fields.append(("author", " and ".join(bib_author(a) for a in rec.authors), True))
-    fields.append(("title", bib_escape(rec.title), True))
-    if rec.container:
-        name = {"article": "journal", "incollection": "booktitle",
-                "inproceedings": "booktitle"}.get(rec.entry_type, "howpublished")
-        fields.append((name, bib_escape(rec.container), False))
-    fields.append(("publisher", bib_escape(rec.publisher), True))
-    fields.append(("address", bib_escape(rec.address), True))
-    fields.append(("year", rec.year, True))
-    fields.append(("volume", bib_escape(rec.volume), False))
-    fields.append(("number", bib_escape(rec.number), False))
-    fields.append(("pages", re.sub(r"\s*[-\u2013\u2014]+\s*", "--", rec.pages), False))
-    fields.append(("url", rec.url, True))
-    fields.append(("isbn", rec.isbn, True))
-    fields.append(("issn", rec.issn, False))
-    fields.append(("doi", rec.doi, False))
-    lines = [f"@{rec.entry_type}{{{key},"]
-    for name, value, always in fields:
-        if value or always:
-            lines.append(f"  {name.ljust(9)} = {{{value}}},")
+def _entry_key_span(entry: str) -> tuple[int, int] | None:
+    """(begin, end) of the cite key when `entry` is exactly one entry "@type{key, ... }"."""
+    if len(entry) < 5 or entry[0] != "@" or entry[-1] != "}":
+        return None
+    opening = 1
+    while opening < len(entry) and entry[opening] in _ASCII_LETTERS:
+        opening += 1
+    if opening == 1 or opening >= len(entry) or entry[opening] != "{":
+        return None
+    key_begin = key_end = opening + 1
+    while (key_end < len(entry) and entry[key_end] not in ",{}"
+           and not entry[key_end].isspace()):
+        key_end += 1
+    if key_end == key_begin or key_end >= len(entry) or entry[key_end] != ",":
+        return None
+    # The braces must balance and the entry must close exactly at its last character.
+    depth = 0
+    i = opening
+    while i < len(entry):
+        ch = entry[i]
+        if ch == "\\":  # escaped character: \{ \} \\ ...
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0 or (depth == 0 and i + 1 != len(entry)):
+                return None
+        i += 1
+    return (key_begin, key_end) if depth == 0 else None
+
+
+_ASCII_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def looks_like_bibtex_entry(entry: str) -> bool:
+    """True when `entry` (stripped) is exactly one well-formed BibTeX entry."""
+    return _entry_key_span(entry.strip(" \t\r\n\f\v")) is not None
+
+
+def bibtex_entry_key(entry: str) -> str:
+    entry = entry.strip(" \t\r\n\f\v")
+    span = _entry_key_span(entry)
+    return entry[span[0]:span[1]] if span else ""
+
+
+def with_bibtex_key(entry: str, key: str) -> str:
+    """`entry` with its cite key replaced (unchanged when it is not one entry)."""
+    entry = entry.strip(" \t\r\n\f\v")
+    span = _entry_key_span(entry)
+    return entry if span is None else entry[:span[0]] + key + entry[span[1]:]
+
+
+def _unique_key(base: str, used_keys: set[str]) -> str:
+    key, n = base, 1
+    while key in used_keys:  # keep cite keys unique within one run
+        n += 1
+        key = f"{base}{n}"
+    used_keys.add(key)
+    return key
+
+
+def entry_for(rec: Record, used_keys: set[str]) -> str:
+    """The BibTeX text of `rec`: the entry served by doi.org, or one rendered from the fields."""
+    if not rec.served_bibtex:
+        return render_bibtex(rec, _unique_key(cite_key(rec), used_keys))
+    key = bibtex_entry_key(rec.served_bibtex)
+    if not key:
+        return rec.served_bibtex  # not a well-formed single entry: passed through untouched
+    return with_bibtex_key(rec.served_bibtex, _unique_key(key, used_keys))
+
+
+_FIELD_ORDER = ("author", "title", "journal", "booktitle", "howpublished", "publisher", "address",
+                "year", "month", "volume", "number", "pages", "url", "isbn", "issn", "doi")
+_PAGE_DASHES = re.compile(r"\s*[-\u2013\u2014]+\s*")
+
+
+def format_entry(entry_type: str, key: str, fields: list[tuple[str, str]]) -> str:
+    """The one layout used for every entry: "@type{key,", one "  name      = value," line per
+    field (names padded to 9 columns), then "}". Fields are put in a fixed order (author, title,
+    journal/booktitle/howpublished, publisher, address, year, month, volume, number, pages, url,
+    isbn, issn, doi, then any others as given). Each value keeps its delimiters ("{...}") or is a
+    bare token such as a month name; fields with an empty value are left out."""
+    rank = {name: n for n, name in enumerate(_FIELD_ORDER)}
+    ordered = sorted(fields, key=lambda f: rank.get(f[0], len(_FIELD_ORDER)))  # stable sort
+    lines = [f"@{entry_type}{{{key},"]
+    lines += [f"  {name.ljust(9)} = {value}," for name, value in ordered if value and value != "{}"]
     lines.append("}")
     return "\n".join(lines)
+
+
+def render_bibtex(rec: Record, key: str) -> str:
+    fields: list[tuple[str, str]] = []
+
+    def add(name: str, value: str) -> None:
+        if value:
+            fields.append((name, "{" + value + "}"))
+
+    add("author", " and ".join(bib_author(a) for a in rec.authors))
+    add("title", bib_escape(rec.title))
+    if rec.container:
+        add({"article": "journal", "incollection": "booktitle",
+             "inproceedings": "booktitle"}.get(rec.entry_type, "howpublished"),
+            bib_escape(rec.container))
+    add("publisher", bib_escape(rec.publisher))
+    add("address", bib_escape(rec.address))
+    add("year", rec.year)
+    add("volume", bib_escape(rec.volume))
+    add("number", bib_escape(rec.number))
+    add("pages", _PAGE_DASHES.sub("--", rec.pages))
+    add("url", rec.url)
+    add("isbn", rec.isbn)
+    add("issn", rec.issn)
+    add("doi", rec.doi)
+    return format_entry(rec.entry_type, key, fields)
 
 
 # --------------------------------------------------------------------------
@@ -415,6 +511,106 @@ def record_from_csl(csl: dict, doi: str) -> Record:
         volume=clean_text(csl.get("volume")),
         number=clean_text(csl.get("issue")),
         pages=clean_text(csl.get("page")))
+
+
+_WS = " \t\r\n\f\v"
+_WS_RUN = re.compile(r"[ \t\r\n\f\v]+")
+_FIELD_NAME = re.compile(r"[A-Za-z0-9_:\-]+")
+
+
+def _split_bibtex_fields(rest: str) -> list[tuple[str, str]] | None:
+    """Splits the inside of one well-formed entry (after "@type{key") into (name, value) fields.
+    Braced or quoted values become "{value}" with whitespace collapsed, digit-only values are
+    braced, other bare values (month=mar, "a" # "b") stay as served; empty and repeated fields are
+    dropped. Returns None when a field is malformed."""
+    fields: list[tuple[str, str]] = []
+    i, n = 0, len(rest)
+    while True:
+        while i < n and (rest[i] in _WS or rest[i] == ","):
+            i += 1
+        if i >= n:
+            return fields
+        eq = rest.find("=", i)
+        if eq < 0:
+            return None
+        name = rest[i:eq].strip(_WS).lower()
+        if not _FIELD_NAME.fullmatch(name):
+            return None
+        i = begin = eq + 1
+        depth, quoted = 0, False
+        while i < n:
+            ch = rest[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if quoted:
+                quoted = ch != '"'
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return None
+            elif ch == '"' and depth == 0:
+                quoted = True
+            elif ch == "," and depth == 0:
+                break
+            i += 1
+        if depth != 0 or quoted:
+            return None
+        raw = rest[begin:min(i, n)].strip(_WS)
+        if not raw:
+            continue
+        group = False  # is the whole value one braced or quoted group?
+        if raw[0] in '{"':
+            d, k, closing = 0, 0, -1
+            while k < len(raw) and closing < 0:
+                ch = raw[k]
+                if ch == "\\":
+                    k += 2
+                    continue
+                if raw[0] == '"':
+                    if ch == '"' and k > 0:
+                        closing = k
+                elif ch == "{":
+                    d += 1
+                elif ch == "}":
+                    d -= 1
+                    if d == 0:
+                        closing = k
+                k += 1
+            group = closing == len(raw) - 1
+        if group:
+            value = _WS_RUN.sub(" ", raw[1:-1]).strip(" ")
+        elif raw.isascii() and raw.isdigit():
+            value = raw
+        else:
+            if all(name != f[0] for f in fields):
+                fields.append((name, raw))
+            continue
+        if not value:
+            continue
+        if name == "pages":
+            value = _PAGE_DASHES.sub("--", value)
+        if all(name != f[0] for f in fields):
+            fields.append((name, "{" + value + "}"))
+
+
+def parse_bibtex_entry(body: bytes, doi: str) -> Record:
+    """doi.org answer to `Accept: application/x-bibtex`: a ready-made entry, no JSON involved. It
+    is re-formatted in the same layout as the entries rendered from the other services."""
+    try:
+        text = body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise RecordError("response is not a single BibTeX entry")
+    entry = text.strip(_WS)
+    span = _entry_key_span(entry)
+    fields = _split_bibtex_fields(entry[span[1]:-1]) if span else None
+    if span is None or fields is None:
+        raise RecordError("response is not a single BibTeX entry")
+    entry_type = entry[1:entry.index("{")].lower()
+    return Record(entry_type=entry_type, doi=doi, url=f"https://doi.org/{doi}",
+                  served_bibtex=format_entry(entry_type, entry[span[0]:span[1]], fields))
 
 
 def parse_csl_json(body: bytes, doi: str) -> Record:
@@ -573,10 +769,14 @@ def sources_for(code: Code) -> list[Source]:
         ]
     quoted = urllib.parse.quote(code.value, safe="/()<>;:-._~")
     csl = "application/vnd.citationstyles.csl+json"
+    bibtex = "application/x-bibtex"
     dx = apply_override(f"https://doi.org/{quoted}")
     cr = apply_override(f"https://api.crossref.org/works/{quoted}")
     oa = apply_override(f"https://api.openalex.org/works/doi:{quoted}")
     return [
+        # doi.org content negotiation: the first request returns a ready-made BibTeX entry
+        # (no JSON parsing); the remaining sources only run when it fails.
+        Source(dx, bibtex, f"GET {dx} [Accept: {bibtex}]", parse_bibtex_entry),
         Source(dx, csl, f"GET {dx} [Accept: {csl}]", parse_csl_json),
         Source(cr, json_accept, f"GET {cr}", parse_crossref),
         Source(oa, json_accept, f"GET {oa}", parse_openalex),
@@ -800,13 +1000,7 @@ def run(argv: list[str]) -> int:
             failed += 1
             continue
 
-        key = base = cite_key(record)
-        n = 1
-        while key in used_keys:  # keep cite keys unique within one run
-            n += 1
-            key = f"{base}{n}"
-        used_keys.add(key)
-        bibtex = render_bibtex(record, key)
+        bibtex = entry_for(record, used_keys)
         entries.append(bibtex)
         if bib_fh:
             bib_fh.write(bibtex + "\n\n")

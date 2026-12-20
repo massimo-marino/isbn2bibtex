@@ -167,6 +167,29 @@ const char* const kCrossrefNature = R"({"status": "ok", "message": {"type": "jou
   "title": ["Crossref title"], "author": [{"family": "Doe", "given": "John"}],
   "issued": {"date-parts": [[2010]]}, "container-title": ["Nature Physics"]}})";
 
+const char* const kBibtexNature =
+    "@article{Smith_2009, title={Quantum {\\&} entanglement}, volume={5}, ISSN={1745-2481}, "
+    "url={http://dx.doi.org/10.1038/nphys1170}, DOI={10.1038/nphys1170}, number={3}, journal={Nature Physics}, "
+    "publisher={Springer Science and Business Media LLC}, author={Smith, Jane}, year={2009}, month=mar, "
+    "pages={190\xE2\x80\x93" "196} }\n";
+
+// kBibtexNature as it must be written: one field per line, in the usual order, UTF-8 dash normalised.
+const char* const kBibtexNaturePretty =
+    "@article{Smith_2009,\n"
+    "  author    = {Smith, Jane},\n"
+    "  title     = {Quantum {\\&} entanglement},\n"
+    "  journal   = {Nature Physics},\n"
+    "  publisher = {Springer Science and Business Media LLC},\n"
+    "  year      = {2009},\n"
+    "  month     = mar,\n"
+    "  volume    = {5},\n"
+    "  number    = {3},\n"
+    "  pages     = {190--196},\n"
+    "  url       = {http://dx.doi.org/10.1038/nphys1170},\n"
+    "  issn      = {1745-2481},\n"
+    "  doi       = {10.1038/nphys1170},\n"
+    "}";
+
 const char* const kCrossrefIsbnKr = R"({"status": "ok", "message": {"total-results": 2, "items": [
   {"type": "book-chapter", "DOI": "10.1000/chapter", "title": ["A chapter"], "author": [{"family": "Wrong", "given": "Ann"}]},
   {"type": "monograph", "DOI": "10.1000/kr", "title": ["The C Programming Language"],
@@ -189,7 +212,10 @@ FakeServer::Handler standard_handler() {
         if (r.target.starts_with("/works?filter=isbn:")) return Reply(200, kCrossrefIsbnKr);
         if (r.target.starts_with("/works/doi:")) return Reply(200, kOpenAlexNature);
         if (r.target.starts_with("/works/")) return Reply(200, kCrossrefNature);
-        if (r.target.starts_with("/10.")) return Reply(200, kCslNature, "application/vnd.citationstyles.csl+json");
+        if (r.target.starts_with("/10.")) {
+            if (r.accept == "application/x-bibtex") return Reply(200, kBibtexNature, "application/x-bibtex");
+            return Reply(200, kCslNature, "application/vnd.citationstyles.csl+json");
+        }
         return Reply(404, "{}");
     };
 }

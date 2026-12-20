@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(isbn2bibtex VERSION 3.0.0 LANGUAGES CXX)
+project(isbn2bibtex VERSION 3.1.0 LANGUAGES CXX)
 
 # Ubuntu 24.04+ with g++ >= 13 only.
 set(CMAKE_CXX_STANDARD 23)

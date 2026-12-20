@@ -413,6 +413,134 @@ TEST(OpenAlex, WrongTypesAndNonObjectDocumentsAreHandled) {
     EXPECT_EQ(r.publisher, "");
 }
 
+// ---- BibTeX entry served by doi.org (Accept: application/x-bibtex) -----------------------------------
+TEST(BibtexEntry, PrettyPrintsTheOneLineEntryServedByDoiOrg) {
+    const Record r = parse_bibtex_entry(testutil::kBibtexNature, "10.1038/nphys1170");
+    EXPECT_EQ(r.served_bibtex, testutil::kBibtexNaturePretty);
+    EXPECT_NE(r.served_bibtex.find("title     = {Quantum {\\&} entanglement}"), std::string::npos);   // nested braces kept
+    EXPECT_NE(r.served_bibtex.find("pages     = {190--196}"), std::string::npos);     // en dash -> "--"
+    EXPECT_NE(r.served_bibtex.find("month     = mar,"), std::string::npos);           // bare token kept bare
+    EXPECT_NE(r.served_bibtex.find("issn      = {"), std::string::npos);              // ISSN -> issn
+    EXPECT_EQ(r.entry_type, "article");
+    EXPECT_EQ(r.doi, "10.1038/nphys1170");
+    EXPECT_EQ(r.url, "https://doi.org/10.1038/nphys1170");
+}
+TEST(BibtexEntry, SurroundingWhitespaceAndBomAreRemoved) {
+    EXPECT_EQ(parse_bibtex_entry("\xEF\xBB\xBF  \r\n@Book{k,\n  title = {T}\n}\r\n\r\n", "10.1000/x").served_bibtex,
+              "@book{k,\n  title     = {T},\n}");                                      // type lower-cased
+    EXPECT_EQ(parse_bibtex_entry("@Book{k, title = {T}}", "10.1000/x").entry_type, "book");
+}
+TEST(BibtexEntry, AlreadyMultiLineEntriesAreRewrittenInTheSameLayout) {
+    EXPECT_EQ(parse_bibtex_entry("@article{k,\r\n  year={2000},\r\n  title={T}\r\n}", "10.1000/x").served_bibtex,
+              "@article{k,\n  title     = {T},\n  year      = {2000},\n}");
+}
+TEST(BibtexEntry, FieldValuesAreNormalised) {
+    const auto pp = [](const char* entry) { return parse_bibtex_entry(entry, "10.1000/x").served_bibtex; };
+    EXPECT_EQ(pp("@misc{k, title = \"Quoted  title\", year = 1999, note = {a\n   b}}"),
+              "@misc{k,\n  title     = {Quoted title},\n  year      = {1999},\n  note      = {a b},\n}");   // quotes -> braces, digits -> braced, spaces collapsed
+    EXPECT_EQ(pp("@misc{k, month = mar, title = {a} # {b}}"), "@misc{k,\n  title     = {a} # {b},\n  month     = mar,\n}");   // concatenation stays as served
+    EXPECT_EQ(pp("@misc{k, pages={1\xE2\x80\x94" "5}, DOI = {10.1/x}, ISSN = {1111-2222}}"),
+              "@misc{k,\n  pages     = {1--5},\n  issn      = {1111-2222},\n  doi       = {10.1/x},\n}");
+}
+TEST(BibtexEntry, EmptyAndDuplicateFieldsAreDropped) {
+    const auto pp = [](const char* entry) { return parse_bibtex_entry(entry, "10.1000/x").served_bibtex; };
+    EXPECT_EQ(pp("@misc{k, title = {T}, publisher = {}, address = { }, issn = \"\", year = , isbn = {  }}"),
+              "@misc{k,\n  title     = {T},\n}");
+    EXPECT_EQ(pp("@misc{k, title = {first}, title = {second}, month = a, month = b}"), "@misc{k,\n  title     = {first},\n  month     = a,\n}");
+    EXPECT_EQ(pp("@misc{k,}"), "@misc{k,\n}");
+}
+TEST(BibtexEntry, CommasEqualsAndEscapesInsideValuesAreNotSeparators) {
+    EXPECT_EQ(parse_bibtex_entry(R"(@misc{k, author = {Smith, Jane and Doe, John}, title = "a, b = \"c\"", note = {x \} y}})", "10.1000/x").served_bibtex,
+              "@misc{k,\n  author    = {Smith, Jane and Doe, John},\n  title     = {a, b = \\\"c\\\"},\n  note      = {x \\} y},\n}");
+}
+TEST(BibtexEntry, MalformedFieldsAreRejectedSoTheJsonSourcesTakeOver) {
+    for (const char* bad : {"@misc{k, title}", "@misc{k, = {x}}", "@misc{k, bad name = {x}}", "@misc{k, t = {x}, u}",
+                            "@misc{k, t = \"unterminated}", "@misc{k, t = x}y}"})
+        EXPECT_THROW(parse_bibtex_entry(bad, "10.1000/x"), RecordError) << bad;
+}
+TEST(BibtexEntry, EscapedBracesDoNotCountAndNestedBracesDo) {
+    EXPECT_TRUE(looks_like_bibtex_entry(R"(@misc{k, note={a \{ b}})"));       // "\{" is a literal brace
+    EXPECT_TRUE(looks_like_bibtex_entry(R"(@misc{k, note={a \} b}})"));
+    EXPECT_TRUE(looks_like_bibtex_entry(R"(@misc{k, title={{Deep {nest}} ed}})"));
+    EXPECT_TRUE(looks_like_bibtex_entry(R"(@misc{k, note={back\\slash}})"));
+    EXPECT_FALSE(looks_like_bibtex_entry(R"(@misc{k, note={a \{ b})"));        // missing closing brace
+}
+TEST(BibtexEntry, AnythingThatIsNotExactlyOneEntryIsRejected) {
+    const char* bad[] = {"", "   ", "<html>Not Acceptable</html>", R"({"title": "T"})", "plain text",
+                         "@", "@{k,}", "@article", "@article{", "@article{k", "@article{k,", "@article{k, title={T}",
+                         "@article k, title={T}}", "@article{, title={T}}", "@article{two words, x={1}}",
+                         "@article{k x={1}}", "@article{k}", "@123{k, x={1}}", "@article[k, x={1}]",
+                         "@article{k, x={1}} trailing", "leading @article{k, x={1}}",
+                         "@article{a, x={1}}@article{b, x={2}}", "@article{a, x={1}}\n@article{b, x={2}}",
+                         "@article{k, x={1}}}", "@article{k, x={1}", "@article{k, x={{1}}"};
+    for (const char* body : bad) {
+        EXPECT_FALSE(looks_like_bibtex_entry(body)) << body;
+        EXPECT_THROW(parse_bibtex_entry(body, "10.1000/x"), RecordError) << body;
+    }
+}
+TEST(BibtexEntry, RejectionMessageSaysWhy) {
+    try {
+        parse_bibtex_entry("<html>", "10.1000/x");
+        FAIL();
+    } catch (const RecordError& e) {
+        EXPECT_STREQ(e.what(), "response is not a single BibTeX entry");
+    }
+}
+TEST(BibtexEntry, MinimalEntryIsAccepted) {
+    EXPECT_TRUE(looks_like_bibtex_entry("@misc{k,}"));
+    EXPECT_TRUE(looks_like_bibtex_entry("  @misc{k,}\n"));
+}
+TEST(BibtexEntry, KeyExtractionAndReplacement) {
+    EXPECT_EQ(bibtex_entry_key(testutil::kBibtexNature), "Smith_2009");
+    EXPECT_EQ(bibtex_entry_key("@book{a:b-1/2,\n x={1}}"), "a:b-1/2");
+    EXPECT_EQ(bibtex_entry_key("not an entry"), "");
+    EXPECT_EQ(with_bibtex_key("@book{old, x={old}}", "new"), "@book{new, x={old}}");   // only the key changes
+    EXPECT_EQ(with_bibtex_key("  @book{old, x={1}}\n", "n2"), "@book{n2, x={1}}");
+    EXPECT_EQ(with_bibtex_key("garbage", "k"), "garbage");
+}
+TEST(EntryFor, ServedEntryIsEmittedPrettyPrinted) {
+    std::set<std::string> used;
+    const Record r = parse_bibtex_entry(testutil::kBibtexNature, "10.1038/nphys1170");
+    EXPECT_EQ(entry_for(r, used), testutil::kBibtexNaturePretty);
+    EXPECT_EQ(used, std::set<std::string>{"Smith_2009"});
+}
+TEST(EntryFor, DuplicateKeysGetANumericSuffix) {
+    std::set<std::string> used;
+    const Record r = parse_bibtex_entry("@article{k, title={T}}", "10.1000/x");
+    EXPECT_EQ(entry_for(r, used), "@article{k,\n  title     = {T},\n}");
+    EXPECT_EQ(entry_for(r, used), "@article{k2,\n  title     = {T},\n}");
+    EXPECT_EQ(entry_for(r, used), "@article{k3,\n  title     = {T},\n}");
+    EXPECT_EQ(used, (std::set<std::string>{"k", "k2", "k3"}));
+}
+TEST(EntryFor, KeysAreUniqueAcrossServedAndRenderedEntries) {
+    std::set<std::string> used;
+    Record generated;
+    generated.title = "Title";
+    generated.year = "2000";
+    generated.key_name = "Doe";
+    EXPECT_EQ(cite_key(generated), "doe2000title");
+    const Record served = parse_bibtex_entry("@misc{doe2000title, x={1}}", "10.1000/x");
+    EXPECT_NE(entry_for(generated, used).find("@book{doe2000title,"), std::string::npos);
+    EXPECT_EQ(entry_for(served, used), "@misc{doe2000title2,\n  x         = {1},\n}");
+    EXPECT_NE(entry_for(generated, used).find("@book{doe2000title3,"), std::string::npos);
+}
+TEST(EntryFor, RecordsWithoutServedEntryAreRenderedFromTheirFields) {
+    std::set<std::string> used;
+    Record r;
+    r.title = "T";
+    r.year = "1999";
+    r.key_name = "Roe";
+    EXPECT_EQ(entry_for(r, used), render_bibtex(r, "roe1999"));
+    EXPECT_EQ(entry_for(r, used), render_bibtex(r, "roe19992"));
+}
+TEST(EntryFor, MalformedServedTextIsPassedThroughAndConsumesNoKey) {
+    std::set<std::string> used;
+    Record r;
+    r.served_bibtex = "not an entry";
+    EXPECT_EQ(entry_for(r, used), "not an entry");
+    EXPECT_TRUE(used.empty());
+}
+
 // ---- parse_response dispatch ------------------------------------------------------------------------
 TEST(ParseResponse, DispatchesToTheRightParser) {
     EXPECT_EQ(parse_response(Source::Parser::OpenLibrary, testutil::kOpenLibraryKr, "9780131103627").publisher, "Prentice Hall");
@@ -421,6 +549,7 @@ TEST(ParseResponse, DispatchesToTheRightParser) {
     EXPECT_EQ(parse_response(Source::Parser::Crossref, testutil::kCrossrefNature, "10.1038/nphys1170").year, "2010");
     EXPECT_EQ(parse_response(Source::Parser::CrossrefIsbn, testutil::kCrossrefIsbnKr, "9780131103627").publisher, "Pearson");
     EXPECT_EQ(parse_response(Source::Parser::OpenAlex, testutil::kOpenAlexNature, "10.1038/nphys1170").volume, "7");
+    EXPECT_EQ(parse_response(Source::Parser::Bibtex, testutil::kBibtexNature, "10.1038/nphys1170").entry_type, "article");
 }
 TEST(ParseResponse, InvalidEnumValueThrowsInsteadOfFallingOffTheEnd) {
     // UB guard: a switch over an enum without a return after it is UB when the value is out of range.

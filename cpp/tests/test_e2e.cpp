@@ -62,7 +62,7 @@ struct E2E : testing::Test {
 TEST_F(E2E, VersionAndHelp) {
     auto o = sh(kBin + " --version");
     EXPECT_EQ(o.exit_code, 0);
-    EXPECT_EQ(o.output, "isbn2bibtex 3.0.0\n");
+    EXPECT_EQ(o.output, "isbn2bibtex 3.1.0\n");
     o = sh(kBin + " --help");
     EXPECT_EQ(o.exit_code, 0);
     EXPECT_NE(o.output.find("USAGE"), std::string::npos);
@@ -84,9 +84,41 @@ TEST_F(E2E, IsbnFallsBackToCrossref) {
     EXPECT_NE(o.output.find("9780131103627: BibTeX generated with request: GET http://127.0.0.1:"), std::string::npos) << o.output;
     EXPECT_NE(o.output.find("/works?filter=isbn:9780131103627"), std::string::npos) << o.output;
 }
+TEST_F(E2E, DoiLookupWritesTheEntryServedByDoiOrgPrettyPrinted) {
+    const auto o = sh(env + kBin + " doi:10.1038/nphys1170 --save-to-file refs --log run.log");
+    EXPECT_EQ(o.exit_code, 0) << o.output;
+    const std::string entry = kBibtexNaturePretty;
+    EXPECT_EQ(dir.read("refs.bib"), entry + "\n\n");
+    EXPECT_EQ(dir.read("clip.txt"), entry + "\n");
+    EXPECT_NE(dir.read("run.log").find("10.1038/nphys1170: BibTeX generated with request: GET http://127.0.0.1:"), std::string::npos);
+    EXPECT_NE(dir.read("run.log").find("/10.1038/nphys1170 [Accept: application/x-bibtex]\n"), std::string::npos);
+    std::size_t bibtex_requests = 0, other = 0;
+    for (const auto& r : server.requests()) (r.accept == "application/x-bibtex" ? bibtex_requests : other) += r.method == "GET";
+    EXPECT_EQ(bibtex_requests, 1u);
+    EXPECT_EQ(other, 0u);                                                     // no JSON request was needed
+}
+TEST_F(E2E, SameDoiTwiceGivesUniqueCiteKeys) {
+    dir.write("codes.txt", "10.1038/nphys1170\ndoi:10.1038/nphys1170\n");
+    const auto o = sh(env + kBin + " --read-from-file codes.txt --save-to-file refs.bib --log run.log");
+    EXPECT_EQ(o.exit_code, 0) << o.output;
+    const std::string bib = dir.read("refs.bib");
+    EXPECT_NE(bib.find("@article{Smith_2009,"), std::string::npos) << bib;
+    EXPECT_NE(bib.find("@article{Smith_20092,"), std::string::npos) << bib;
+}
+TEST_F(E2E, DoiFallsBackToCslJsonWhenDoiOrgAnswersNotAcceptableToBibtex) {
+    FakeServer no_bibtex([](const Request& r) -> Reply {
+        if (r.accept == "application/x-bibtex") return Reply(406, "");
+        return standard_handler()(r);
+    });
+    const auto o = sh("env -u WAYLAND_DISPLAY PATH=" + (dir.path() / "bin").string() + " " + std::string(i2b::kOverrideEnv) + "=" +
+                      no_bibtex.base() + " " + kBin + " doi:10.1038/nphys1170 --log z.log");
+    EXPECT_EQ(o.exit_code, 0) << o.output;
+    EXPECT_NE(o.output.find("[Accept: application/vnd.citationstyles.csl+json]"), std::string::npos) << o.output;
+    EXPECT_NE(dir.read("clip.txt").find("journal   = {Nature Physics}"), std::string::npos);
+}
 TEST_F(E2E, DoiFallsBackToOpenAlex) {
     FakeServer only_openalex([](const Request& r) -> Reply {
-        if (r.target.starts_with("/works/doi:") || r.method == "HEAD") return standard_handler()(r);
+        if (r.target.starts_with("/works/doi:") || r.method == "HEAD") return standard_handler()(r);   // others: 404
         return Reply(404, "{}");
     });
     const auto o = sh("env -u WAYLAND_DISPLAY PATH=" + (dir.path() / "bin").string() + " " + std::string(i2b::kOverrideEnv) + "=" +
