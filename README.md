@@ -32,7 +32,7 @@ The 2 programs must implement the following requirements:
 16. the log, `.bib` and input files must be three different files;
 17. optional command line argument --help must print a help text about the usage of the tool;
 18. optional command line argument --version must print the version of the tool;
-19. all C++23 code for isbn2bibtex must be unit testable using Googletest; see requirement 22 for the implementation of the unit tests;
+19. all C++23 code for isbn2bibtex must be unit testable using Googletest; see requirement 23 for the implementation of the unit tests;
 20. for the C++23 implementation: Provide a `Makefile` for compiling the C++23 program so that it runs on linux ubuntu 24.04 or later; do not to generate code for other platforms or operating systems. In the `Makefile` also implement: `makes strip`; `make clean`; `make install`; `make uninstall`; `make help`. The compilation outputs and binaries must be saved in a build directory, e.g. `build/`. The binary executable must be installed in the default place for linux ubuntu, if not specified otherwise;
 21. provide a `README-cpp.md` for the C++23 implementation detailing: requirements for the development environment and their installation, for building, and for running the C++23 code; what it does and how; how to build it and install/uninstall (list all `Makefile` capabilities); how to use it with examples;
 22. provide a `README-py.md` for the python implementation detailing: requirements for the development environment and their installation, for building (if needed), and for running the python code; what it does and how; how to use it with examples;
